@@ -1,18 +1,17 @@
 --[[
     Angelhub - Emergency Hamburg (Roblox) - PC + Mobile (Delta / Arceus X Neo style executors)
     UI library: WindUI (Footagesus)
-    Tabs: Aimbot (+ Silent Aim), Visual, Misc, Settings
+    Tabs: Aimbot (+ Silent Aim), Gun (mods + hit sounds), Visual, Misc, Settings
 
     STATUS: written without access to the game or an executor. Untested.
 
-    Aimbot has NO on-screen button. Aim modes:
-      Auto           - aims whenever a valid target is inside the FOV circle (default on mobile)
-      While Touching - aims only while a finger is on the game view (camera drag / fire touch)
-      Key (PC)       - hold a key (default on PC)
-
-    Silent Aim redirects Mouse.Hit/Target/UnitRay, Camera ray helpers, Workspace rays, and (optionally)
-    one RemoteEvent/RemoteFunction you pick from the built-in remote logger. The game's real hit
-    path is unknown, so the logger exists to find it. Hooks are installed lazily on first use.
+    Aim modes (no on-screen button): Auto / While Touching / Key (PC).
+    Gun mods are HEURISTIC: they scan the equipped tool (attributes, Value objects, ModuleScript tables)
+    for field names such as recoil/spread/ammo, report what they found, and restore on unequip/unload.
+    Client-side only: a server-authoritative game will ignore changes the server does not read from the client.
+    Hit sounds are HEURISTIC: played when another player's health drops while you are shooting.
+    Safe Mode (default ON) caps aggressive values and blocks the riskiest features. It reduces obvious
+    signals; it is NOT a guarantee against bans.
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -24,12 +23,15 @@ end
 --------------------------------------------------------------------------------
 -- Services
 --------------------------------------------------------------------------------
-local Players          = game:GetService("Players")
-local RunService       = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Workspace        = game:GetService("Workspace")
-local CoreGui          = game:GetService("CoreGui")
-local VirtualUser      = game:GetService("VirtualUser")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local Workspace         = game:GetService("Workspace")
+local CoreGui           = game:GetService("CoreGui")
+local VirtualUser       = game:GetService("VirtualUser")
+local SoundService      = game:GetService("SoundService")
+local Debris            = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local Mouse       = LocalPlayer:GetMouse()
@@ -47,6 +49,14 @@ end
 
 local HAS_CHECKCALLER = type(checkcaller) == "function"
 local HAS_HOOK = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function"
+
+local function randName()
+    local t = {}
+    for i = 1, math.random(8, 14) do
+        t[i] = string.char(math.random(0, 1) == 0 and math.random(97, 122) or math.random(65, 90))
+    end
+    return table.concat(t)
+end
 
 local function resolveGuiParent()
     if type(gethui) == "function" then
@@ -67,41 +77,65 @@ local GuiParent = resolveGuiParent()
 -- Settings (single source of truth for every feature)
 --------------------------------------------------------------------------------
 local S = {
+    Safe = { Enabled = true },
     Aimbot = {
         Enabled = false,
         Mode = IS_MOBILE and "Auto" or "Key (PC)",
         Key = "Right Mouse",
         Part = "Head",
-        Strength = 35,       -- 1..100, share of the remaining angle closed per 1/60 s
+        Strength = 30,       -- 1..100, share of the remaining angle closed per 1/60 s
         Prediction = 0,      -- milliseconds of target velocity added to the aim point
-        Sticky = true,       -- keep the current target until it leaves 1.4x FOV / dies / is hidden
+        Humanize = 25,       -- 0..100: reaction delay + aim wobble
+        Sticky = true,
         FOV = 120, ShowFOV = true, FOVColor = Color3.fromRGB(255, 255, 255),
         TeamCheck = false, WallCheck = true, MaxDistance = 500,
     },
     Silent = {
-        Enabled = false, Part = "Head", HitChance = 100, Prediction = 0,
-        FOV = 150, ShowFOV = true, FOVColor = Color3.fromRGB(255, 80, 80),
+        Enabled = false, Part = "Head", HitChance = 80, Prediction = 0,
+        FOV = 120, ShowFOV = true, FOVColor = Color3.fromRGB(255, 80, 80),
         TeamCheck = false, WallCheck = true, MaxDistance = 500,
-        MinRayLength = 20,   -- studs; shorter Workspace rays are left alone (UNCALIBRATED)
+        MinRayLength = 20,
         LogRemotes = false,
         RemoteRedirect = false,
-        RemoteArgIndex = 0,  -- 0 = every Vector3/CFrame argument, N = only argument N (also handles Instances)
+        RemoteArgIndex = 0,
+    },
+    Gun = {
+        NoRecoil = false, NoSpread = false, FastReload = false, FullAuto = false,
+        RapidFire = false, RapidMult = 2, InfAmmo = false,
+    },
+    Hit = {
+        Enabled = false, Preset = "Ping (built-in)", CustomId = "",
+        Volume = 3, Pitch = 100, KillPitch = 140,
+        OnlyWhenShooting = true, MaxDistance = 500, MinDamage = 1,
+        -- headshot sound (CS2 style): plays instead of the normal hit sound on a detected headshot
+        HeadshotPreset = "Ping (built-in)", HeadshotCustom = "",
+        HeadshotVolume = 5, HeadshotPitch = 170,
+        CrosshairHead = true,   -- headshot if the victim's head is the body part nearest the crosshair
+        HeadRadius = 40,        -- pixels around the crosshair/cursor that count as "on the head"
+        HeadshotDamagePct = 0,  -- also headshot if one hit removes >= this % of max health (0 = off)
     },
     Visual = {
         Enabled = false, Boxes = true, Names = true, Health = true, Distance = true,
         Tracers = false, Chams = false, TeamCheck = false, UseTeamColor = false,
         MaxDistance = 1500, Color = Color3.fromRGB(255, 60, 60),
-        ForceGui = false,    -- use BillboardGui/SelectionBox even if Drawing exists
-        YOffset = 0,         -- pixel shift for Drawing objects if they render offset on your executor
+        ForceGui = false, YOffset = 0,
     },
     Misc = {
-        WalkSpeed = false, WalkSpeedValue = 24,
-        JumpPower = false, JumpPowerValue = 60,
+        WalkSpeed = false, WalkSpeedValue = 22,
+        JumpPower = false, JumpPowerValue = 55,
         InfiniteJump = false, Noclip = false,
         FOV = false, FOVValue = 90,
         AntiAFK = true,
     },
 }
+
+-- Caps applied only while Safe Mode is on.
+local SAFE = { AimFOV = 160, SilentFOV = 150, Strength = 35, HitChance = 85, WalkSpeed = 24, JumpPower = 60 }
+
+local function eff(v, cap)
+    if S.Safe.Enabled then return math.min(v, cap) end
+    return v
+end
 
 local AimKeys = {
     ["Right Mouse"] = Enum.UserInputType.MouseButton2,
@@ -207,8 +241,8 @@ local function checkPart(part, point, fov, wallCheck, maxDistance)
     return d
 end
 
-local function getClosestTarget(point, cfg)
-    local best, bestPlr, bestDist = nil, nil, cfg.FOV
+local function getClosestTarget(point, cfg, fov)
+    local best, bestPlr, bestDist = nil, nil, fov
     for _, plr in ipairs(Players:GetPlayers()) do
         local part = partOf(plr, cfg.Part, cfg.TeamCheck)
         if part then
@@ -220,15 +254,15 @@ local function getClosestTarget(point, cfg)
 end
 
 -- state = { Player = <locked player or nil> }
-local function acquire(state, point, cfg, sticky)
+local function acquire(state, point, cfg, sticky, fov)
     if sticky and state.Player then
         local part = partOf(state.Player, cfg.Part, cfg.TeamCheck)
-        if part and checkPart(part, point, cfg.FOV * 1.4, cfg.WallCheck, cfg.MaxDistance) then
+        if part and checkPart(part, point, fov * 1.4, cfg.WallCheck, cfg.MaxDistance) then
             return part
         end
         state.Player = nil
     end
-    local part, plr = getClosestTarget(point, cfg)
+    local part, plr = getClosestTarget(point, cfg, fov)
     state.Player = plr
     return part
 end
@@ -242,7 +276,7 @@ end
 -- Overlay ScreenGui (FOV circle fallback)
 --------------------------------------------------------------------------------
 local Overlay = Instance.new("ScreenGui")
-Overlay.Name = "AngelhubOverlay"
+Overlay.Name = randName()
 Overlay.ResetOnSpawn = false
 Overlay.IgnoreGuiInset = true -- so offsets match viewport coordinates
 Overlay.DisplayOrder = 100
@@ -267,6 +301,7 @@ local function newFOVCircle()
     end
 
     local f = Instance.new("Frame")
+    f.Name = randName()
     f.AnchorPoint = Vector2.new(0.5, 0.5)
     f.BackgroundTransparency = 1
     f.BorderSizePixel = 0
@@ -298,6 +333,7 @@ local SilentCircle = newFOVCircle()
 local aimHeld = false
 local activeTouches = {} -- [InputObject] = true, only touches the GUI did not consume
 local touchCount = 0
+local lastFire = 0       -- os.clock() of the last click/tap anywhere (used by hit sounds)
 
 local function matchesAimKey(input)
     local key = AimKeys[S.Aimbot.Key]
@@ -318,8 +354,12 @@ local function releaseAim()
 end
 
 track(UserInputService.InputBegan:Connect(function(input, processed)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+        lastFire = os.clock()
+    end
     if processed then return end
-    if input.UserInputType == Enum.UserInputType.Touch and not activeTouches[input] then
+    if t == Enum.UserInputType.Touch and not activeTouches[input] then
         activeTouches[input] = true
         touchCount = touchCount + 1
     end
@@ -355,7 +395,7 @@ local RayMethods = {
 }
 
 local function silentRoll()
-    local chance = S.Silent.HitChance
+    local chance = eff(S.Silent.HitChance, SAFE.HitChance)
     return chance >= 100 or math.random(1, 100) <= chance
 end
 
@@ -593,6 +633,7 @@ end
 
 local function newFallback()
     local gui = Instance.new("BillboardGui")
+    gui.Name = randName()
     gui.AlwaysOnTop = true
     gui.Size = UDim2.fromOffset(140, 40)
     gui.StudsOffset = Vector3.new(0, 2.8, 0)
@@ -607,6 +648,7 @@ local function newFallback()
     gui.Parent = GuiParent
 
     local box = Instance.new("SelectionBox")
+    box.Name = randName()
     box.LineThickness = 0.03
     box.SurfaceTransparency = 1
     box.Parent = GuiParent
@@ -728,6 +770,7 @@ local function updateVisuals()
             if char and V.Chams then
                 if not h then
                     h = Instance.new("Highlight")
+                    h.Name = randName()
                     h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
                     h.FillTransparency = 0.5
                     h.Parent = GuiParent
@@ -760,7 +803,141 @@ local function updateVisuals()
     end
 end
 
+--------------------------------------------------------------------------------
+-- Hit sounds (heuristic: another player's health drops while you are shooting)
+--------------------------------------------------------------------------------
+-- Built-in client sounds; availability on your client version is UNVERIFIED. Use "Custom ID" otherwise.
+local HitPresets = {
+    ["Ping (built-in)"]  = "rbxasset://sounds/electronicpingshort.wav",
+    ["Click (built-in)"] = "rbxasset://sounds/clickfast.wav",
+}
+
+-- Accepts: a number (asset id), an "rbxassetid://..." / "rbxasset://..." string, or the name of an
+-- audio file inside the executor workspace folder (needs isfile + getcustomasset).
+local function resolveCustom(id)
+    if id == nil or id == "" then return nil end
+    if tonumber(id) then return "rbxassetid://" .. id end
+    if string.sub(id, 1, 3) == "rbx" then return id end
+    if type(isfile) == "function" and type(getcustomasset) == "function" then
+        local okF, exists = pcall(isfile, id)
+        if okF and exists then
+            local okA, asset = pcall(getcustomasset, id)
+            if okA and asset then return asset end
+        end
+    end
+    return nil
+end
+
+local function resolveSoundId()
+    local H = S.Hit
+    if H.Preset == "Custom ID" then return resolveCustom(H.CustomId) end
+    return HitPresets[H.Preset]
+end
+
+local function resolveHeadshotId()
+    local H = S.Hit
+    if H.HeadshotPreset == "Custom ID" then return resolveCustom(H.HeadshotCustom) end
+    return HitPresets[H.HeadshotPreset]
+end
+
+local function playHit(kill, headshot)
+    local H = S.Hit
+    local id, volume, pitch
+    if headshot then
+        id = resolveHeadshotId() or resolveSoundId() -- fall back to the normal sound if no headshot sound resolves
+        volume, pitch = H.HeadshotVolume, H.HeadshotPitch
+    else
+        id = resolveSoundId()
+        volume, pitch = H.Volume, (kill and H.KillPitch or H.Pitch)
+    end
+    if not id then return end
+    local snd = Instance.new("Sound")
+    snd.Name = randName()
+    snd.SoundId = id
+    snd.Volume = volume
+    snd.PlaybackSpeed = pitch / 100
+    snd.Parent = SoundService
+    snd:Play()
+    Debris:AddItem(snd, 5)
+end
+
+local HitConns = {} -- [plr] = { Char = conn, Hum = conn }
+local lastHitPlay = 0
+
+-- Heuristic: the game does not tell us which body part was hit, so we infer a headshot from
+-- (a) the head being the body part nearest the crosshair, and/or (b) one hit removing a large share of health.
+local function isHeadshot(plr, delta, maxHealth)
+    local H = S.Hit
+    if H.HeadshotDamagePct > 0 and maxHealth > 0 and (delta / maxHealth) * 100 >= H.HeadshotDamagePct then
+        return true
+    end
+    if H.CrosshairHead then
+        local char = plr.Character
+        local head = char and char:FindFirstChild("Head")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if head and root and Camera then
+            local point = getAimPoint()
+            local hp, headOnScreen = Camera:WorldToViewportPoint(head.Position)
+            local rp = Camera:WorldToViewportPoint(root.Position)
+            if headOnScreen then
+                local headDist = (Vector2.new(hp.X, hp.Y) - point).Magnitude
+                local rootDist = (Vector2.new(rp.X, rp.Y) - point).Magnitude
+                if headDist <= H.HeadRadius and headDist < rootDist then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function onEnemyDamaged(plr, delta, killed, maxHealth)
+    local H = S.Hit
+    if not H.Enabled or not Camera then return end
+    local now = os.clock()
+    if H.OnlyWhenShooting and now - lastFire > 0.6 then return end
+    if delta < H.MinDamage then return end
+    local char = plr.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root or (root.Position - Camera.CFrame.Position).Magnitude > H.MaxDistance then return end
+    if now - lastHitPlay < 0.04 then return end
+    lastHitPlay = now
+    playHit(killed, isHeadshot(plr, delta, maxHealth or 100))
+end
+
+local function hookPlayerHealth(plr)
+    if plr == LocalPlayer or HitConns[plr] then return end
+    local rec = {}
+    HitConns[plr] = rec
+
+    local function bindChar(char)
+        task.spawn(function()
+            local hum = char:WaitForChild("Humanoid", 10)
+            if not hum or Unloaded or HitConns[plr] ~= rec then return end
+            if rec.Hum then rec.Hum:Disconnect() end
+            local last = hum.Health
+            rec.Hum = hum.HealthChanged:Connect(function(h)
+                local delta = last - h
+                last = h
+                if delta > 0 then onEnemyDamaged(plr, delta, h <= 0, hum.MaxHealth) end
+            end)
+        end)
+    end
+
+    rec.Char = plr.CharacterAdded:Connect(bindChar)
+    if plr.Character then bindChar(plr.Character) end
+end
+
+local function unhookPlayerHealth(plr)
+    local rec = HitConns[plr]
+    if not rec then return end
+    HitConns[plr] = nil
+    for _, c in pairs(rec) do pcall(function() c:Disconnect() end) end
+end
+
+track(Players.PlayerAdded:Connect(hookPlayerHealth))
+for _, plr in ipairs(Players:GetPlayers()) do hookPlayerHealth(plr) end
+
 track(Players.PlayerRemoving:Connect(function(plr)
+    unhookPlayerHealth(plr)
     local o = ESPObjects[plr]
     if o then removeESP(o) ESPObjects[plr] = nil end
     local f = Fallback[plr]
@@ -770,27 +947,263 @@ track(Players.PlayerRemoving:Connect(function(plr)
 end))
 
 --------------------------------------------------------------------------------
+-- Gun mods (heuristic scan of the equipped tool; restores originals)
+--------------------------------------------------------------------------------
+local GunEntries = {}
+local scannedTool = nil
+
+local function norm(s)
+    return (string.lower(tostring(s)):gsub("[^%w]", ""))
+end
+
+local function has(n, list)
+    for _, s in ipairs(list) do
+        if string.find(n, s, 1, true) then return true end
+    end
+    return false
+end
+
+local RuleLists = {
+    Recoil      = { "recoil" },
+    Spread      = { "spread", "inaccuracy", "bloom" },
+    Reload      = { "reloadtime", "reloadduration", "reloaddelay" },
+    DelayDown   = { "firedelay", "shootdelay", "shotdelay", "cooldown", "timebetweenshots", "firecooldown" },
+    RateUp      = { "firerate", "rateoffire", "rpm", "shotspersecond" },
+    Ammo        = { "ammo", "clip", "magazine" },
+    AmmoExclude = { "type", "damage", "pickup", "box", "cost", "price" },
+}
+local FullAutoKeys = { auto = true, automatic = true, fullauto = true, isautomatic = true, autofire = true, isauto = true }
+
+local function addEntry(out, kind, container, key, leafName, parentKey, value, label)
+    if #out >= 400 then return end
+    table.insert(out, {
+        Kind = kind, Container = container, Key = key,
+        Leaf = norm(leafName), Norm = norm(parentKey .. leafName),
+        Orig = value, Applied = false, NoRestore = false, Label = label,
+    })
+end
+
+local function collectTable(tbl, parentKey, depth, visited, out, label)
+    if depth > 3 or visited[tbl] or #out >= 400 then return end
+    visited[tbl] = true
+    pcall(function()
+        for k, v in pairs(tbl) do
+            if type(k) == "string" then
+                local t = type(v)
+                if t == "number" or t == "boolean" then
+                    addEntry(out, "table", tbl, k, k, parentKey, v, label .. "." .. k)
+                elseif t == "table" then
+                    collectTable(v, k, depth + 1, visited, out, label .. "." .. k)
+                end
+            end
+        end
+    end)
+end
+
+local function collectInstance(inst, out, visited)
+    local okA, attrs = pcall(function() return inst:GetAttributes() end)
+    if okA and type(attrs) == "table" then
+        for name, v in pairs(attrs) do
+            local t = type(v)
+            if t == "number" or t == "boolean" then
+                addEntry(out, "attr", inst, name, name, "", v, inst.Name .. "@" .. name)
+            end
+        end
+    end
+    if inst:IsA("NumberValue") or inst:IsA("IntValue") or inst:IsA("BoolValue") then
+        addEntry(out, "value", inst, "Value", inst.Name, "", inst.Value, inst:GetFullName())
+    elseif inst:IsA("ModuleScript") then
+        local ok, mod = pcall(require, inst)
+        if ok and type(mod) == "table" then
+            collectTable(mod, "", 1, visited, out, inst.Name)
+        end
+    end
+end
+
+local function getEntry(e)
+    local ok, v = pcall(function()
+        if e.Kind == "attr" then return e.Container:GetAttribute(e.Key) end
+        if e.Kind == "value" then return e.Container.Value end
+        return e.Container[e.Key]
+    end)
+    if ok then return v end
+    return nil
+end
+
+local function setEntry(e, v)
+    pcall(function()
+        if e.Kind == "attr" then e.Container:SetAttribute(e.Key, v)
+        elseif e.Kind == "value" then e.Container.Value = v
+        else e.Container[e.Key] = v end
+    end)
+end
+
+local function matchCategory(e)
+    local n, orig = e.Norm, e.Orig
+    local isNum = type(orig) == "number"
+    if isNum and has(n, RuleLists.Recoil) then return "NoRecoil" end
+    if isNum and has(n, RuleLists.Spread) then return "NoSpread" end
+    if isNum and has(n, RuleLists.Reload) then return "FastReload" end
+    if isNum and (has(n, RuleLists.DelayDown) or has(n, RuleLists.RateUp)) then return "RapidFire" end
+    if isNum and has(n, RuleLists.Ammo) and not has(n, RuleLists.AmmoExclude) then return "InfAmmo" end
+    if type(orig) == "boolean" and FullAutoKeys[e.Leaf] then return "FullAuto" end
+    return nil
+end
+
+local function categoryEnabled(cat)
+    local G = S.Gun
+    if cat == "NoRecoil" then return G.NoRecoil end
+    if cat == "NoSpread" then return G.NoSpread end
+    if cat == "FastReload" then return G.FastReload end
+    if cat == "FullAuto" then return G.FullAuto end
+    if cat == "RapidFire" then return G.RapidFire and not S.Safe.Enabled end
+    if cat == "InfAmmo" then return G.InfAmmo and not S.Safe.Enabled end
+    return false
+end
+
+local function valueFor(cat, e)
+    local orig = e.Orig
+    if cat == "NoRecoil" or cat == "NoSpread" then return 0 end
+    if cat == "FastReload" then return orig * 0.1 end
+    if cat == "RapidFire" then
+        local mult = math.max(S.Gun.RapidMult, 1)
+        local isDelay = has(e.Norm, RuleLists.DelayDown)
+            or (has(e.Norm, RuleLists.RateUp) and orig < 2 and not string.find(e.Norm, "rpm", 1, true))
+        if isDelay then return orig / mult end
+        return orig * mult
+    end
+    if cat == "InfAmmo" then return math.max(orig, 999) end
+    if cat == "FullAuto" then return true end
+    return nil
+end
+
+local function restoreGun()
+    for _, e in ipairs(GunEntries) do
+        if e.Applied and not e.NoRestore then setEntry(e, e.Orig) end
+        e.Applied = false
+    end
+end
+
+local function applyEntry(e)
+    local cat = matchCategory(e)
+    if cat and categoryEnabled(cat) then
+        local want = valueFor(cat, e)
+        if want ~= nil and getEntry(e) ~= want then setEntry(e, want) end
+        e.Applied = true
+        if cat == "InfAmmo" then e.NoRestore = true end
+    elseif e.Applied then
+        if not e.NoRestore then setEntry(e, e.Orig) end
+        e.Applied = false
+    end
+end
+
+local function anyGunMod()
+    local G = S.Gun
+    return G.NoRecoil or G.NoSpread or G.FastReload or G.FullAuto
+        or (G.RapidFire and not S.Safe.Enabled) or (G.InfAmmo and not S.Safe.Enabled)
+end
+
+local function scanTool(tool)
+    local out, visited = {}, {}
+    collectInstance(tool, out, visited)
+    for _, d in ipairs(tool:GetDescendants()) do
+        if #out >= 400 then break end
+        collectInstance(d, out, visited)
+    end
+    local lname = string.lower(tool.Name)
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if #out >= 400 then break end
+        if d:IsA("ModuleScript") and string.lower(d.Name) == lname then
+            collectInstance(d, out, visited)
+        end
+    end
+    GunEntries = out
+    local matched = 0
+    for _, e in ipairs(out) do
+        if matchCategory(e) then matched = matched + 1 end
+    end
+    if notify then
+        notify(string.format("Gun scan: %d fields in '%s', %d match mod rules.", #out, tool.Name, matched), 6)
+    end
+end
+
+local gunAccum = 0
+local function stepGun(dt)
+    gunAccum = gunAccum + dt
+    if gunAccum < 0.25 then return end
+    gunAccum = 0
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool ~= scannedTool then
+        restoreGun()
+        GunEntries = {}
+        scannedTool = nil
+    end
+    if tool and not scannedTool and anyGunMod() then
+        scannedTool = tool
+        scanTool(tool)
+    end
+    for _, e in ipairs(GunEntries) do applyEntry(e) end
+end
+
+local function rescanGun()
+    restoreGun()
+    GunEntries = {}
+    scannedTool = nil
+end
+
+local function gunFieldLines()
+    local lines = {}
+    for _, e in ipairs(GunEntries) do
+        table.insert(lines, string.format("%s = %s [%s]", e.Label, tostring(e.Orig), matchCategory(e) or "-"))
+    end
+    return lines
+end
+
+--------------------------------------------------------------------------------
 -- Frame steps
 --------------------------------------------------------------------------------
 local aimState = { Player = nil }
 local silentState = { Player = nil }
+local lastAimPart, aimAcquiredAt = nil, 0
 
 local function stepCircles(point)
     local A, Si = S.Aimbot, S.Silent
-    AimCircle.Update(A.Enabled and A.ShowFOV, point, A.FOV, A.FOVColor)
-    SilentCircle.Update(Si.Enabled and Si.ShowFOV, point, Si.FOV, Si.FOVColor)
+    AimCircle.Update(A.Enabled and A.ShowFOV, point, eff(A.FOV, SAFE.AimFOV), A.FOVColor)
+    SilentCircle.Update(Si.Enabled and Si.ShowFOV, point, eff(Si.FOV, SAFE.SilentFOV), Si.FOVColor)
 end
 
 local function stepAimbot(point, dt)
     local A = S.Aimbot
     if not (A.Enabled and isAiming()) then
         aimState.Player = nil
+        lastAimPart = nil
         return
     end
-    local part = acquire(aimState, point, A, A.Sticky)
-    if not part then return end
-    local goal = CFrame.lookAt(Camera.CFrame.Position, predicted(part, A.Prediction))
-    local s = math.clamp(A.Strength / 100, 0.01, 1)
+    local part = acquire(aimState, point, A, A.Sticky, eff(A.FOV, SAFE.AimFOV))
+    if not part then
+        lastAimPart = nil
+        return
+    end
+
+    local now = os.clock()
+    if part ~= lastAimPart then
+        lastAimPart = part
+        aimAcquiredAt = now
+    end
+    local h = math.clamp(A.Humanize, 0, 100) / 100
+    if now - aimAcquiredAt < h * 0.25 then return end -- human-like reaction delay
+
+    local pos = predicted(part, A.Prediction)
+    if h > 0 then
+        pos = pos + Vector3.new(
+            math.noise(now * 2.3, 1.7), math.noise(now * 1.9, 8.1), math.noise(now * 2.7, 4.4)
+        ) * (h * 1.2)
+    end
+
+    local goal = CFrame.lookAt(Camera.CFrame.Position, pos)
+    local s = math.clamp(eff(A.Strength, SAFE.Strength) / 100, 0.01, 1)
     local alpha = 1 - (1 - s) ^ (dt * 60) -- frame-rate independent smoothing
     Camera.CFrame = Camera.CFrame:Lerp(goal, math.clamp(alpha, 0, 1))
 end
@@ -798,7 +1211,7 @@ end
 local function stepSilent(point)
     local Si = S.Silent
     if Si.Enabled and HOOKS_OK then
-        SilentTarget = acquire(silentState, point, Si, true)
+        SilentTarget = acquire(silentState, point, Si, true, eff(Si.FOV, SAFE.SilentFOV))
         SilentPos = SilentTarget and predicted(SilentTarget, Si.Prediction) or nil
     else
         SilentTarget, SilentPos = nil, nil
@@ -806,7 +1219,7 @@ local function stepSilent(point)
     end
 end
 
-local RENDER_NAME = "Angelhub_Main"
+local RENDER_NAME = randName()
 
 local function onFrame(dt)
     if Unloaded then return end
@@ -833,21 +1246,22 @@ local function getHumanoid()
     return char and char:FindFirstChildOfClass("Humanoid")
 end
 
-track(RunService.Heartbeat:Connect(function()
+track(RunService.Heartbeat:Connect(function(dt)
     if Unloaded then return end
     local M = S.Misc
     local hum = getHumanoid()
     if hum then
-        if M.WalkSpeed then hum.WalkSpeed = M.WalkSpeedValue end
+        if M.WalkSpeed then hum.WalkSpeed = eff(M.WalkSpeedValue, SAFE.WalkSpeed) end
         if M.JumpPower then
             hum.UseJumpPower = true
-            hum.JumpPower = M.JumpPowerValue
+            hum.JumpPower = eff(M.JumpPowerValue, SAFE.JumpPower)
         end
     end
+    safe("gun mods", stepGun, dt)
 end))
 
 track(RunService.Stepped:Connect(function()
-    if Unloaded or not S.Misc.Noclip then return end
+    if Unloaded or not S.Misc.Noclip or S.Safe.Enabled then return end
     local char = LocalPlayer.Character
     if not char then return end
     for _, p in ipairs(char:GetDescendants()) do
@@ -856,7 +1270,7 @@ track(RunService.Stepped:Connect(function()
 end))
 
 track(UserInputService.JumpRequest:Connect(function()
-    if Unloaded or not S.Misc.InfiniteJump then return end
+    if Unloaded or not S.Misc.InfiniteJump or S.Safe.Enabled then return end
     local hum = getHumanoid()
     if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
 end))
@@ -905,11 +1319,16 @@ local function Unload()
     S.Silent.Enabled = false -- hooks stay installed (if they were) but become pass-through
     S.Silent.LogRemotes = false
     S.Silent.RemoteRedirect = false
+    S.Hit.Enabled = false
     SilentTarget, SilentPos, RedirectRemote = nil, nil, nil
     releaseAim()
 
+    pcall(restoreGun)
+    GunEntries = {}
+
     pcall(RunService.UnbindFromRenderStep, RunService, RENDER_NAME)
     for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    for plr in pairs(HitConns) do unhookPlayerHealth(plr) end
 
     for _, o in pairs(ESPObjects) do removeESP(o) end
     for _, f in pairs(Fallback) do removeFallback(f) end
@@ -933,6 +1352,32 @@ local function Unload()
 end
 
 env.Angelhub = { Unload = Unload }
+
+--------------------------------------------------------------------------------
+-- Self test (diagnostics)
+--------------------------------------------------------------------------------
+local function selfTestLines()
+    local guiPath = "?"
+    pcall(function() guiPath = GuiParent:GetFullName() end)
+    return {
+        "Platform: " .. (IS_MOBILE and "mobile" or "PC"),
+        "Drawing API: " .. tostring(HAS_DRAWING),
+        "hookmetamethod + getnamecallmethod: " .. tostring(HAS_HOOK),
+        "checkcaller: " .. tostring(HAS_CHECKCALLER),
+        "hooks installed: " .. tostring(HOOKS_OK),
+        "gethui: " .. tostring(type(gethui) == "function"),
+        "require: " .. tostring(type(require) == "function"),
+        "setclipboard: " .. tostring(type(setclipboard) == "function"),
+        "GUI parent: " .. guiPath,
+        "Camera: " .. tostring(Camera ~= nil),
+        "Players in server: " .. #Players:GetPlayers(),
+        "Character: " .. tostring(LocalPlayer.Character ~= nil),
+        "Scanned tool: " .. (scannedTool and scannedTool.Name or "none"),
+        "Gun fields found: " .. #GunEntries,
+        "Hit sound id: " .. tostring(resolveSoundId()),
+        "Safe Mode: " .. tostring(S.Safe.Enabled),
+    }
+end
 
 --------------------------------------------------------------------------------
 -- WindUI
@@ -1001,6 +1446,17 @@ local function toggle(tab, flag, title, default, setter)
     return el
 end
 
+-- Toggle for a feature that Safe Mode blocks; tells the user instead of silently doing nothing.
+local function riskyToggle(tab, flag, title, tbl, key, onSet)
+    return toggle(tab, flag, title, false, function(v)
+        tbl[key] = v
+        if onSet then onSet(v) end
+        if v and S.Safe.Enabled then
+            notify(title .. " is blocked while Safe Mode is ON (Settings tab).", 5)
+        end
+    end)
+end
+
 local function slider(tab, flag, title, min, max, default, setter)
     local el = tab:Slider({
         Title = title, Step = 1,
@@ -1035,6 +1491,15 @@ local function colorpicker(tab, flag, title, default, setter)
     return el
 end
 
+local function input(tab, flag, title, placeholder, default, setter)
+    local el = tab:Input({
+        Title = title, Value = default, Placeholder = placeholder,
+        Callback = function(v) setter(tostring(v or "")) end,
+    })
+    register(flag, el)
+    return el
+end
+
 local function button(tab, title, callback)
     tab:Button({ Title = title, Callback = callback })
 end
@@ -1059,6 +1524,7 @@ dropdown(AimTab, "aim_key", "Aim Key (PC, Key mode)",
     S.Aimbot.Key, function(v) S.Aimbot.Key = v aimHeld = false end)
 dropdown(AimTab, "aim_part", "Target Part", PartList, S.Aimbot.Part, bind(S.Aimbot, "Part"))
 slider(AimTab, "aim_strength", "Strength (higher = snappier)", 1, 100, S.Aimbot.Strength, bind(S.Aimbot, "Strength"))
+slider(AimTab, "aim_humanize", "Humanize (reaction delay + wobble)", 0, 100, S.Aimbot.Humanize, bind(S.Aimbot, "Humanize"))
 slider(AimTab, "aim_pred", "Prediction (ms)", 0, 300, S.Aimbot.Prediction, bind(S.Aimbot, "Prediction"))
 toggle(AimTab, "aim_sticky", "Sticky Target", S.Aimbot.Sticky, bind(S.Aimbot, "Sticky"))
 slider(AimTab, "aim_fov", "FOV (pixels)", 10, 600, S.Aimbot.FOV, bind(S.Aimbot, "FOV"))
@@ -1146,6 +1612,98 @@ button(AimTab, "Clear remote log", function()
     notify("Remote log cleared.")
 end)
 
+-- Gun tab ---------------------------------------------------------------------
+local GunTab = Window:Tab({ Title = "Gun", Icon = "target" })
+
+section(GunTab, "Gun Mods (heuristic: scans the equipped tool for matching field names)")
+toggle(GunTab, "gun_norecoil", "No Recoil", false, bind(S.Gun, "NoRecoil"))
+toggle(GunTab, "gun_nospread", "No Spread", false, bind(S.Gun, "NoSpread"))
+toggle(GunTab, "gun_reload", "Fast Reload (x0.1 reload time)", false, bind(S.Gun, "FastReload"))
+toggle(GunTab, "gun_fullauto", "Full Auto (sets auto/automatic flags)", false, bind(S.Gun, "FullAuto"))
+riskyToggle(GunTab, "gun_rapid", "Rapid Fire", S.Gun, "RapidFire")
+slider(GunTab, "gun_rapidmult", "Rapid Fire Multiplier", 2, 10, S.Gun.RapidMult, bind(S.Gun, "RapidMult"))
+riskyToggle(GunTab, "gun_ammo", "Infinite Ammo (client-side, heuristic)", S.Gun, "InfAmmo")
+button(GunTab, "Rescan equipped gun", function()
+    rescanGun()
+    notify("Rescan queued: equip a gun with a mod enabled.")
+end)
+button(GunTab, "Print / copy scanned gun fields", function()
+    local lines = gunFieldLines()
+    if #lines == 0 then
+        notify("No fields scanned yet: enable a gun mod and equip a gun first.", 5)
+        return
+    end
+    local text = table.concat(lines, "\n")
+    print(text)
+    if type(setclipboard) == "function" then pcall(setclipboard, text) end
+    notify(string.format("%d gun fields printed to console%s.", #lines,
+        type(setclipboard) == "function" and " and copied" or ""), 5)
+end)
+
+section(GunTab, "Hit Sounds (heuristic: plays when another player's health drops while you shoot)")
+toggle(GunTab, "hit_enabled", "Enable Hit Sound", false, bind(S.Hit, "Enabled"))
+dropdown(GunTab, "hit_preset", "Sound", { "Ping (built-in)", "Click (built-in)", "Custom ID" },
+    S.Hit.Preset, bind(S.Hit, "Preset"))
+input(GunTab, "hit_custom", "Custom Sound ID (number or rbxasset/rbxassetid link)", "e.g. 123456789", S.Hit.CustomId,
+    bind(S.Hit, "CustomId"))
+slider(GunTab, "hit_volume", "Volume", 1, 10, S.Hit.Volume, bind(S.Hit, "Volume"))
+slider(GunTab, "hit_pitch", "Pitch (%)", 50, 200, S.Hit.Pitch, bind(S.Hit, "Pitch"))
+slider(GunTab, "hit_killpitch", "Kill Pitch (%)", 50, 250, S.Hit.KillPitch, bind(S.Hit, "KillPitch"))
+toggle(GunTab, "hit_shootonly", "Only when I'm shooting (last 0.6s)", S.Hit.OnlyWhenShooting,
+    bind(S.Hit, "OnlyWhenShooting"))
+slider(GunTab, "hit_dist", "Max Distance (studs)", 50, 1000, S.Hit.MaxDistance, bind(S.Hit, "MaxDistance"))
+slider(GunTab, "hit_mindmg", "Min Damage", 1, 50, S.Hit.MinDamage, bind(S.Hit, "MinDamage"))
+
+section(GunTab, "Headshot Sound (CS2 style - you supply the audio)")
+dropdown(GunTab, "hs_preset", "Headshot Sound", { "Ping (built-in)", "Click (built-in)", "Custom ID" },
+    S.Hit.HeadshotPreset, bind(S.Hit, "HeadshotPreset"))
+input(GunTab, "hs_custom", "Headshot Sound: asset ID, rbxassetid link, or audio file name in executor workspace",
+    "e.g. 123456789 or headshot.mp3", S.Hit.HeadshotCustom, bind(S.Hit, "HeadshotCustom"))
+slider(GunTab, "hs_volume", "Headshot Volume", 1, 10, S.Hit.HeadshotVolume, bind(S.Hit, "HeadshotVolume"))
+slider(GunTab, "hs_pitch", "Headshot Pitch (%)", 50, 250, S.Hit.HeadshotPitch, bind(S.Hit, "HeadshotPitch"))
+toggle(GunTab, "hs_crosshair", "Headshot = head nearest the crosshair", S.Hit.CrosshairHead,
+    bind(S.Hit, "CrosshairHead"))
+slider(GunTab, "hs_radius", "Head radius around crosshair (px)", 10, 150, S.Hit.HeadRadius,
+    bind(S.Hit, "HeadRadius"))
+slider(GunTab, "hs_dmgpct", "Also headshot if one hit >= X% of max health (0 = off)", 0, 100,
+    S.Hit.HeadshotDamagePct, bind(S.Hit, "HeadshotDamagePct"))
+button(GunTab, "Test headshot sound (reports if it loaded)", function()
+    local id = resolveHeadshotId() or resolveSoundId()
+    if not id then
+        notify("No headshot sound set. Paste an asset ID or a workspace file name.", 6)
+        return
+    end
+    playHit(false, true)
+    local snd = Instance.new("Sound")
+    snd.Name = randName()
+    snd.SoundId = id
+    snd.Parent = SoundService
+    task.spawn(function()
+        local t0 = os.clock()
+        while not snd.IsLoaded and os.clock() - t0 < 4 do task.wait(0.1) end
+        notify(snd.IsLoaded and "Headshot sound loaded OK." or ("Headshot sound failed to load: " .. id), 6)
+        snd:Destroy()
+    end)
+end)
+button(GunTab, "Test hit sound (reports if it loaded)", function()
+    local id = resolveSoundId()
+    if not id then
+        notify("No sound ID set.")
+        return
+    end
+    playHit(false)
+    local snd = Instance.new("Sound")
+    snd.Name = randName()
+    snd.SoundId = id
+    snd.Parent = SoundService
+    task.spawn(function()
+        local t0 = os.clock()
+        while not snd.IsLoaded and os.clock() - t0 < 4 do task.wait(0.1) end
+        notify(snd.IsLoaded and "Sound loaded OK." or ("Sound failed to load: " .. id), 6)
+        snd:Destroy()
+    end)
+end)
+
 -- Visual tab ------------------------------------------------------------------
 local VisTab = Window:Tab({ Title = "Visual", Icon = "eye" })
 
@@ -1171,13 +1729,13 @@ slider(VisTab, "esp_yoff", "Drawing Y Offset (if boxes are shifted)", -100, 100,
 -- Misc tab --------------------------------------------------------------------
 local MiscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
 
-section(MiscTab, "Movement")
+section(MiscTab, "Movement (capped while Safe Mode is ON)")
 toggle(MiscTab, "misc_ws", "WalkSpeed", false, setWalkSpeed)
 slider(MiscTab, "misc_wsval", "WalkSpeed Value", 16, 200, S.Misc.WalkSpeedValue, bind(S.Misc, "WalkSpeedValue"))
 toggle(MiscTab, "misc_jp", "JumpPower", false, setJumpPower)
 slider(MiscTab, "misc_jpval", "JumpPower Value", 50, 300, S.Misc.JumpPowerValue, bind(S.Misc, "JumpPowerValue"))
-toggle(MiscTab, "misc_infjump", "Infinite Jump", false, bind(S.Misc, "InfiniteJump"))
-toggle(MiscTab, "misc_noclip", "Noclip", false, bind(S.Misc, "Noclip"))
+riskyToggle(MiscTab, "misc_infjump", "Infinite Jump", S.Misc, "InfiniteJump")
+riskyToggle(MiscTab, "misc_noclip", "Noclip", S.Misc, "Noclip")
 
 section(MiscTab, "Camera / Utility")
 toggle(MiscTab, "misc_fov", "Camera FOV", false, setCameraFOV)
@@ -1186,6 +1744,11 @@ toggle(MiscTab, "misc_afk", "Anti-AFK", S.Misc.AntiAFK, bind(S.Misc, "AntiAFK"))
 
 -- Settings tab ----------------------------------------------------------------
 local SetTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+
+section(SetTab, "Safe Mode (reduces obvious signals, no ban guarantee)")
+toggle(SetTab, "safe_mode",
+    "Safe Mode (caps aim/speed values; blocks Noclip, Inf Jump, Rapid Fire, Inf Ammo)",
+    S.Safe.Enabled, bind(S.Safe, "Enabled"))
 
 section(SetTab, "Interface")
 local MenuKeys = { "RightShift", "RightControl", "Insert", "Delete", "End", "H", "K" }
@@ -1216,12 +1779,21 @@ button(SetTab, "Load Config", function()
     notify(ok and "Config loaded." or "Config not found or config manager unavailable.")
 end)
 
+section(SetTab, "Diagnostics")
+button(SetTab, "Run self test (prints + copies)", function()
+    local text = table.concat(selfTestLines(), "\n")
+    print(text)
+    if type(setclipboard) == "function" then pcall(setclipboard, text) end
+    notify("Self test printed to console" .. (type(setclipboard) == "function" and " and copied." or "."), 5)
+end)
+
 section(SetTab, "Script")
 button(SetTab, "Unload Angelhub", Unload)
 
 pcall(function() Window:SelectTab(1) end)
 
 notify("Angelhub loaded" .. (IS_MOBILE and " (mobile mode)." or "."))
+notify("Safe Mode is ON: it caps values and blocks Noclip, Inf Jump, Rapid Fire, Inf Ammo. Toggle in Settings.", 8)
 if IS_MOBILE then
     notify("Mobile: aim point is the screen center. Aim Mode 'Auto' needs no button.", 7)
 end

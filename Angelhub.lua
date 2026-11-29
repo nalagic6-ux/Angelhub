@@ -92,7 +92,7 @@ local S = {
     },
     Silent = {
         Enabled = false, Part = "Head", HitChance = 80, Prediction = 0,
-        FOV = 120, ShowFOV = true, FOVColor = Color3.fromRGB(255, 80, 80),
+        FOV = 120, ShowFOV = false, FOVColor = Color3.fromRGB(255, 80, 80),
         TeamCheck = false, WallCheck = true, MaxDistance = 500,
         MinRayLength = 20,
         LogRemotes = false,
@@ -119,6 +119,9 @@ local S = {
         Tracers = false, Chams = false, TeamCheck = false, UseTeamColor = false,
         MaxDistance = 1500, Color = Color3.fromRGB(255, 60, 60),
         ForceGui = false, YOffset = 0,
+        BoxStyle = "Corner",     -- "Full" or "Corner" (Drawing mode)
+        BoxFill = false, Skeleton = false, HeadDot = false, HeldItem = true,
+        TracerOrigin = "Bottom", -- "Bottom", "Center" or "Top"
     },
     Misc = {
         WalkSpeed = false, WalkSpeedValue = 22,
@@ -126,6 +129,8 @@ local S = {
         InfiniteJump = false, Noclip = false,
         FOV = false, FOVValue = 90,
         AntiAFK = true,
+        SpeedMethod = "WalkSpeed", -- "WalkSpeed" or "CFrame"
+        RainbowCar = false, RainbowSpeed = 15, RainbowAll = false,
     },
 }
 
@@ -283,23 +288,7 @@ Overlay.DisplayOrder = 100
 Overlay.Parent = GuiParent
 
 local function newFOVCircle()
-    if HAS_DRAWING then
-        local c = Drawing.new("Circle")
-        c.Thickness = 1
-        c.NumSides = 64
-        c.Filled = false
-        c.Visible = false
-        return {
-            Update = function(visible, pos, radius, color)
-                c.Visible = visible
-                c.Position = pos + Vector2.new(0, S.Visual.YOffset)
-                c.Radius = radius
-                c.Color = color
-            end,
-            Remove = function() pcall(function() c:Remove() end) end,
-        }
-    end
-
+    -- GUI circle on every executor (Drawing circles were unreliable on mobile)
     local f = Instance.new("Frame")
     f.Name = randName()
     f.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -310,7 +299,7 @@ local function newFOVCircle()
     corner.CornerRadius = UDim.new(1, 0)
     corner.Parent = f
     local stroke = Instance.new("UIStroke")
-    stroke.Thickness = 1
+    stroke.Thickness = 2
     stroke.Parent = f
     f.Parent = Overlay
     return {
@@ -597,10 +586,46 @@ local Fallback = {}     -- BillboardGui/SelectionBox per player
 local Chams = {}        -- Highlight per player
 local lastDrawingMode = nil
 
+-- Standard Roblox rig part names (not game-specific data).
+local BONES_R15 = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local BONES_R6 = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local MAX_BONES = 14
+local ESP_SINGLE = { "Box", "Fill", "Name", "Info", "Health", "HealthBack", "Tracer", "HeadDot" }
+local ESP_ARRAYS = { "Corners", "Bones" }
+
+local function eachDrawing(o, fn)
+    for _, k in ipairs(ESP_SINGLE) do
+        if o[k] then fn(o[k]) end
+    end
+    for _, k in ipairs(ESP_ARRAYS) do
+        for _, d in ipairs(o[k]) do fn(d) end
+    end
+end
+
 local function newESP()
+    local function line(thickness)
+        local l = Drawing.new("Line")
+        l.Thickness = thickness
+        return l
+    end
+
     local box = Drawing.new("Square")
     box.Thickness = 1
     box.Filled = false
+
+    local fill = Drawing.new("Square")
+    fill.Thickness = 1
+    fill.Filled = true
+    fill.Transparency = 0.15
 
     local name = Drawing.new("Text")
     name.Size = 13
@@ -612,23 +637,28 @@ local function newESP()
     info.Center = true
     info.Outline = true
 
-    local health = Drawing.new("Line")
-    health.Thickness = 2
+    local headDot = Drawing.new("Circle")
+    headDot.Thickness = 1
+    headDot.Filled = false
+    headDot.NumSides = 16
 
-    local tracer = Drawing.new("Line")
-    tracer.Thickness = 1
-
-    local o = { Box = box, Name = name, Info = info, Health = health, Tracer = tracer }
-    for _, d in pairs(o) do d.Visible = false end
+    local o = {
+        Box = box, Fill = fill, Name = name, Info = info,
+        Health = line(2), HealthBack = line(4), Tracer = line(1), HeadDot = headDot,
+        Corners = {}, Bones = {},
+    }
+    for i = 1, 8 do o.Corners[i] = line(1) end
+    for i = 1, MAX_BONES do o.Bones[i] = line(1) end
+    eachDrawing(o, function(d) d.Visible = false end)
     return o
 end
 
 local function hideESP(o)
-    for _, d in pairs(o) do d.Visible = false end
+    eachDrawing(o, function(d) d.Visible = false end)
 end
 
 local function removeESP(o)
-    for _, d in pairs(o) do pcall(function() d:Remove() end) end
+    eachDrawing(o, function(d) pcall(function() d:Remove() end) end)
 end
 
 local function newFallback()
@@ -694,32 +724,114 @@ local function drawESP(o, plr, hum, root, head, dist, color, viewport)
     local width = height * 0.55
     local x = top.X - width / 2
     local y = math.min(top.Y, bottom.Y)
+    local pos = Vector2.new(x, y) + off
+    local size = Vector2.new(width, height)
 
-    o.Box.Size = Vector2.new(width, height)
-    o.Box.Position = Vector2.new(x, y) + off
+    -- box: full outline, corner brackets, optional translucent fill
+    o.Box.Size = size
+    o.Box.Position = pos
     o.Box.Color = color
-    o.Box.Visible = V.Boxes
+    o.Box.Visible = V.Boxes and V.BoxStyle == "Full"
 
+    o.Fill.Size = size
+    o.Fill.Position = pos
+    o.Fill.Color = color
+    o.Fill.Visible = V.Boxes and V.BoxFill
+
+    if V.Boxes and V.BoxStyle == "Corner" then
+        local cl = math.max(width * 0.25, 4)
+        local x1, y1 = pos.X, pos.Y
+        local x2, y2 = pos.X + width, pos.Y + height
+        local segs = {
+            { Vector2.new(x1, y1), Vector2.new(x1 + cl, y1) }, { Vector2.new(x1, y1), Vector2.new(x1, y1 + cl) },
+            { Vector2.new(x2, y1), Vector2.new(x2 - cl, y1) }, { Vector2.new(x2, y1), Vector2.new(x2, y1 + cl) },
+            { Vector2.new(x1, y2), Vector2.new(x1 + cl, y2) }, { Vector2.new(x1, y2), Vector2.new(x1, y2 - cl) },
+            { Vector2.new(x2, y2), Vector2.new(x2 - cl, y2) }, { Vector2.new(x2, y2), Vector2.new(x2, y2 - cl) },
+        }
+        for i = 1, 8 do
+            local l = o.Corners[i]
+            l.From, l.To, l.Color, l.Visible = segs[i][1], segs[i][2], color, true
+        end
+    else
+        for i = 1, 8 do o.Corners[i].Visible = false end
+    end
+
+    -- name above, distance + held item below
     o.Name.Text = plr.DisplayName
     o.Name.Position = Vector2.new(top.X, y - 16) + off
     o.Name.Color = color
     o.Name.Visible = V.Names
 
-    o.Info.Text = string.format("%d studs", math.floor(dist))
+    local infoParts = {}
+    if V.Distance then table.insert(infoParts, string.format("%d studs", math.floor(dist))) end
+    if V.HeldItem and hum.Parent then
+        local tool = hum.Parent:FindFirstChildOfClass("Tool")
+        if tool then table.insert(infoParts, tool.Name) end
+    end
+    o.Info.Text = table.concat(infoParts, " | ")
     o.Info.Position = Vector2.new(top.X, y + height + 2) + off
     o.Info.Color = color
-    o.Info.Visible = V.Distance
+    o.Info.Visible = #infoParts > 0
 
+    -- health bar with dark backing
     local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-    o.Health.From = Vector2.new(x - 4, y + height) + off
-    o.Health.To = Vector2.new(x - 4, y + height - height * frac) + off
+    local bx = x - 5
+    o.HealthBack.From = Vector2.new(bx, y + height + 1) + off
+    o.HealthBack.To = Vector2.new(bx, y - 1) + off
+    o.HealthBack.Color = Color3.new(0, 0, 0)
+    o.HealthBack.Visible = V.Health
+    o.Health.From = Vector2.new(bx, y + height) + off
+    o.Health.To = Vector2.new(bx, y + height - height * frac) + off
     o.Health.Color = Color3.fromRGB(255, 0, 0):Lerp(Color3.fromRGB(0, 255, 0), frac)
     o.Health.Visible = V.Health
 
-    o.Tracer.From = Vector2.new(viewport.X / 2, viewport.Y) + off
+    -- tracer
+    local origin
+    if V.TracerOrigin == "Center" then
+        origin = Vector2.new(viewport.X / 2, viewport.Y / 2)
+    elseif V.TracerOrigin == "Top" then
+        origin = Vector2.new(viewport.X / 2, 0)
+    else
+        origin = Vector2.new(viewport.X / 2, viewport.Y)
+    end
+    o.Tracer.From = origin + off
     o.Tracer.To = Vector2.new(bottom.X, bottom.Y) + off
     o.Tracer.Color = color
     o.Tracer.Visible = V.Tracers
+
+    -- head dot
+    local hp = Camera:WorldToViewportPoint(head.Position)
+    o.HeadDot.Position = Vector2.new(hp.X, hp.Y) + off
+    o.HeadDot.Radius = math.max(height * 0.06, 2)
+    o.HeadDot.Color = color
+    o.HeadDot.Visible = V.HeadDot and hp.Z > 0
+
+    -- skeleton
+    if V.Skeleton and hum.Parent then
+        local char = hum.Parent
+        local bones = char:FindFirstChild("UpperTorso") and BONES_R15 or BONES_R6
+        for i = 1, MAX_BONES do
+            local l = o.Bones[i]
+            local pair = bones[i]
+            local visible = false
+            if pair then
+                local a, b = char:FindFirstChild(pair[1]), char:FindFirstChild(pair[2])
+                if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+                    local pa = Camera:WorldToViewportPoint(a.Position)
+                    local pb = Camera:WorldToViewportPoint(b.Position)
+                    if pa.Z > 0 and pb.Z > 0 then
+                        l.From = Vector2.new(pa.X, pa.Y) + off
+                        l.To = Vector2.new(pb.X, pb.Y) + off
+                        l.Color = color
+                        visible = true
+                    end
+                end
+            end
+            l.Visible = visible
+        end
+    else
+        for i = 1, MAX_BONES do o.Bones[i].Visible = false end
+    end
 end
 
 local function updateFallback(plr, char, hum, head, dist, color)
@@ -738,6 +850,10 @@ local function updateFallback(plr, char, hum, head, dist, color)
     local parts = {}
     if V.Health then table.insert(parts, string.format("HP %d", math.floor(hum.Health))) end
     if V.Distance then table.insert(parts, string.format("%d studs", math.floor(dist))) end
+    if V.HeldItem then
+        local tool = char:FindFirstChildOfClass("Tool")
+        if tool then table.insert(parts, tool.Name) end
+    end
     if #parts > 0 then table.insert(lines, table.concat(parts, " | ")) end
 
     f.Gui.Adornee = head
@@ -1170,8 +1286,9 @@ local lastAimPart, aimAcquiredAt = nil, 0
 
 local function stepCircles(point)
     local A, Si = S.Aimbot, S.Silent
-    AimCircle.Update(A.Enabled and A.ShowFOV, point, eff(A.FOV, SAFE.AimFOV), A.FOVColor)
-    SilentCircle.Update(Si.Enabled and Si.ShowFOV, point, eff(Si.FOV, SAFE.SilentFOV), Si.FOVColor)
+    -- shown whenever "Show FOV Circle" is on, even if the feature itself is still off
+    AimCircle.Update(A.ShowFOV, point, eff(A.FOV, SAFE.AimFOV), A.FOVColor)
+    SilentCircle.Update(Si.ShowFOV, point, eff(Si.FOV, SAFE.SilentFOV), Si.FOVColor)
 end
 
 local function stepAimbot(point, dt)
@@ -1246,18 +1363,101 @@ local function getHumanoid()
     return char and char:FindFirstChildOfClass("Humanoid")
 end
 
+-- CFrame speed: pushes the root part along the move direction (extra studs/s on top of normal speed).
+local function stepCFrameSpeed(dt)
+    local M = S.Misc
+    if not (M.WalkSpeed and M.SpeedMethod == "CFrame") then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 or hum.SeatPart ~= nil then return end -- seated: vehicle handles motion
+    local dir = hum.MoveDirection
+    if dir.Magnitude < 0.1 then return end
+    local extra = math.max(eff(M.WalkSpeedValue, SAFE.WalkSpeed) - Orig.WalkSpeed, 0)
+    root.CFrame = root.CFrame + dir * (extra * dt)
+end
+
+-- Rainbow car: client-side recolor of the vehicle you are seated in (other players do not see it).
+local Car = { Model = nil, Parts = {}, Orig = {} }
+
+local function getVehicleModel()
+    local hum = getHumanoid()
+    local seat = hum and hum.SeatPart
+    if not seat then return nil end
+    local m = seat:FindFirstAncestorOfClass("Model")
+    if not m then return nil end
+    while m.Parent and m.Parent:IsA("Model") do m = m.Parent end
+    return m
+end
+
+local function carRestore()
+    for part, col in pairs(Car.Orig) do
+        pcall(function() part.Color = col end)
+    end
+    Car.Model, Car.Parts, Car.Orig = nil, {}, {}
+end
+
+local function carCollect(model)
+    Car.Parts, Car.Orig = {}, {}
+    for _, d in ipairs(model:GetDescendants()) do
+        if #Car.Parts >= 600 then break end
+        if d:IsA("BasePart") then
+            local skip = false
+            if not S.Misc.RainbowAll then
+                local mat = d.Material
+                skip = d.Transparency >= 0.5 or mat == Enum.Material.Glass or mat == Enum.Material.Neon
+                    or mat == Enum.Material.ForceField
+                    or has(string.lower(d.Name), { "wheel", "tire", "light", "glass", "window", "siren", "lamp" })
+            end
+            if not skip then
+                Car.Orig[d] = d.Color
+                table.insert(Car.Parts, d)
+            end
+        end
+    end
+end
+
+local carAccum = 0
+local function stepRainbowCar(dt)
+    if not S.Misc.RainbowCar then
+        if Car.Model then carRestore() end
+        return
+    end
+    carAccum = carAccum + dt
+    if carAccum < 0.05 then return end
+    carAccum = 0
+
+    local model = getVehicleModel()
+    if model ~= Car.Model then
+        carRestore()
+        if not model then return end
+        Car.Model = model
+        carCollect(model)
+    end
+    if not model then return end
+
+    local color = Color3.fromHSV((os.clock() * S.Misc.RainbowSpeed / 20) % 1, 1, 1)
+    for _, part in ipairs(Car.Parts) do
+        if part.Parent then part.Color = color end
+    end
+end
+
 track(RunService.Heartbeat:Connect(function(dt)
     if Unloaded then return end
     local M = S.Misc
     local hum = getHumanoid()
     if hum then
-        if M.WalkSpeed then hum.WalkSpeed = eff(M.WalkSpeedValue, SAFE.WalkSpeed) end
+        if M.WalkSpeed and M.SpeedMethod == "WalkSpeed" then
+            hum.WalkSpeed = eff(M.WalkSpeedValue, SAFE.WalkSpeed)
+        end
         if M.JumpPower then
             hum.UseJumpPower = true
             hum.JumpPower = eff(M.JumpPowerValue, SAFE.JumpPower)
         end
     end
     safe("gun mods", stepGun, dt)
+    safe("cframe speed", stepCFrameSpeed, dt)
+    safe("rainbow car", stepRainbowCar, dt)
 end))
 
 track(RunService.Stepped:Connect(function()
@@ -1288,6 +1488,15 @@ local function setWalkSpeed(on)
     if on and not S.Misc.WalkSpeed and hum then Orig.WalkSpeed = hum.WalkSpeed end
     S.Misc.WalkSpeed = on
     if not on and hum then hum.WalkSpeed = Orig.WalkSpeed end
+    if on and S.Safe.Enabled and S.Misc.WalkSpeedValue > SAFE.WalkSpeed then
+        notify(string.format("Safe Mode caps speed at %d. Turn Safe Mode off (Settings) for more.", SAFE.WalkSpeed), 6)
+    end
+end
+
+local function setSpeedMethod(method)
+    S.Misc.SpeedMethod = method
+    local hum = getHumanoid()
+    if method == "CFrame" and hum then hum.WalkSpeed = Orig.WalkSpeed end -- stop WalkSpeed override
 end
 
 local function setJumpPower(on)
@@ -1323,6 +1532,8 @@ local function Unload()
     SilentTarget, SilentPos, RedirectRemote = nil, nil, nil
     releaseAim()
 
+    S.Misc.RainbowCar = false
+    pcall(carRestore)
     pcall(restoreGun)
     GunEntries = {}
 
@@ -1382,6 +1593,14 @@ end
 --------------------------------------------------------------------------------
 -- WindUI
 --------------------------------------------------------------------------------
+-- Visible failure message: before WindUI exists there is no other way to tell the user something broke.
+local function fatal(msg)
+    warn("[Angelhub] " .. msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Angelhub", Text = msg, Duration = 10 })
+    end)
+end
+
 local WindUI
 do
     local urls = {
@@ -1398,7 +1617,7 @@ do
         lastErr = lib
     end
     if not WindUI then
-        warn("[Angelhub] Could not load WindUI: " .. tostring(lastErr))
+        fatal("Could not load WindUI (" .. tostring(lastErr) .. "). Check HttpGet/internet in your executor and run again.")
         Unload()
         return
     end
@@ -1410,14 +1629,22 @@ notify = function(content, duration)
     end)
 end
 
-Window = WindUI:CreateWindow({
-    Title = "Angelhub",
-    Icon = "crosshair",
-    Author = "Emergency Hamburg",
-    Folder = "Angelhub",
-    Size = IS_MOBILE and UDim2.fromOffset(480, 320) or UDim2.fromOffset(580, 460),
-    Theme = "Dark",
-})
+local okWin, winOrErr = pcall(function()
+    return WindUI:CreateWindow({
+        Title = "Angelhub",
+        Icon = "crosshair",
+        Author = "Emergency Hamburg",
+        Folder = "Angelhub",
+        Size = IS_MOBILE and UDim2.fromOffset(480, 320) or UDim2.fromOffset(580, 460),
+        Theme = "Dark",
+    })
+end)
+if not okWin or not winOrErr then
+    fatal("WindUI CreateWindow failed: " .. tostring(winOrErr))
+    Unload()
+    return
+end
+Window = winOrErr
 
 local Config
 pcall(function() Config = Window.ConfigManager:CreateConfig("Angelhub") end)
@@ -1437,11 +1664,32 @@ local function bind(tbl, key)
     return function(v) tbl[key] = v end
 end
 
+-- Every element is created inside a guard: one bad WindUI call must not abort the rest of the menu.
+local uiErrors = {}
+local function uiGuard(what, fn)
+    local ok, res = pcall(fn)
+    if not ok then
+        table.insert(uiErrors, what .. ": " .. tostring(res))
+        warn("[Angelhub] UI element failed (" .. what .. "): " .. tostring(res))
+        return nil
+    end
+    return res
+end
+
+-- If a tab cannot be created, hand back a stand-in whose methods do nothing.
+local function makeTab(title, icon)
+    local tab = uiGuard("tab " .. title, function() return Window:Tab({ Title = title, Icon = icon }) end)
+    if tab then return tab end
+    return setmetatable({}, { __index = function() return function() return nil end end })
+end
+
 local function toggle(tab, flag, title, default, setter)
-    local el = tab:Toggle({
-        Title = title, Value = default, Default = default,
-        Callback = function(v) setter(v) end,
-    })
+    local el = uiGuard("toggle " .. title, function()
+        return tab:Toggle({
+            Title = title, Value = default, Default = default,
+            Callback = function(v) setter(v) end,
+        })
+    end)
     register(flag, el)
     return el
 end
@@ -1458,56 +1706,66 @@ local function riskyToggle(tab, flag, title, tbl, key, onSet)
 end
 
 local function slider(tab, flag, title, min, max, default, setter)
-    local el = tab:Slider({
-        Title = title, Step = 1,
-        Value = { Min = min, Max = max, Default = default },
-        Callback = function(v)
-            v = tonumber(v)
-            if v then setter(v) end
-        end,
-    })
+    local el = uiGuard("slider " .. title, function()
+        return tab:Slider({
+            Title = title, Step = 1,
+            Value = { Min = min, Max = max, Default = default },
+            Callback = function(v)
+                v = tonumber(v)
+                if v then setter(v) end
+            end,
+        })
+    end)
     register(flag, el)
     return el
 end
 
 local function dropdown(tab, flag, title, values, default, setter)
-    local el = tab:Dropdown({
-        Title = title, Values = values, Value = default,
-        Callback = function(v)
-            if type(v) == "table" then v = v[1] end
-            if v ~= nil then setter(v) end
-        end,
-    })
+    local el = uiGuard("dropdown " .. title, function()
+        return tab:Dropdown({
+            Title = title, Values = values, Value = default,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v ~= nil then setter(v) end
+            end,
+        })
+    end)
     register(flag, el)
     return el
 end
 
 local function colorpicker(tab, flag, title, default, setter)
-    local el = tab:Colorpicker({
-        Title = title, Default = default,
-        Callback = function(c) setter(c) end,
-    })
+    local el = uiGuard("colorpicker " .. title, function()
+        return tab:Colorpicker({
+            Title = title, Default = default,
+            Callback = function(c) setter(c) end,
+        })
+    end)
     register(flag, el)
     return el
 end
 
 local function input(tab, flag, title, placeholder, default, setter)
-    local el = tab:Input({
-        Title = title, Value = default, Placeholder = placeholder,
-        Callback = function(v) setter(tostring(v or "")) end,
-    })
+    local el = uiGuard("input " .. title, function()
+        return tab:Input({
+            Title = title, Value = default, Placeholder = placeholder,
+            Callback = function(v) setter(tostring(v or "")) end,
+        })
+    end)
     register(flag, el)
     return el
 end
 
 local function button(tab, title, callback)
-    tab:Button({ Title = title, Callback = callback })
+    uiGuard("button " .. title, function()
+        return tab:Button({ Title = title, Callback = callback })
+    end)
 end
 
 local PartList = { "Head", "Torso", "HumanoidRootPart" }
 
 -- Aimbot tab ------------------------------------------------------------------
-local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
+local AimTab = makeTab("Aimbot", "crosshair")
 
 section(AimTab, "Aimbot")
 toggle(AimTab, "aim_enabled", "Enable Aimbot", false, function(v)
@@ -1527,7 +1785,7 @@ slider(AimTab, "aim_strength", "Strength (higher = snappier)", 1, 100, S.Aimbot.
 slider(AimTab, "aim_humanize", "Humanize (reaction delay + wobble)", 0, 100, S.Aimbot.Humanize, bind(S.Aimbot, "Humanize"))
 slider(AimTab, "aim_pred", "Prediction (ms)", 0, 300, S.Aimbot.Prediction, bind(S.Aimbot, "Prediction"))
 toggle(AimTab, "aim_sticky", "Sticky Target", S.Aimbot.Sticky, bind(S.Aimbot, "Sticky"))
-slider(AimTab, "aim_fov", "FOV (pixels)", 10, 600, S.Aimbot.FOV, bind(S.Aimbot, "FOV"))
+slider(AimTab, "aim_fov", "FOV (pixels; capped at 160 while Safe Mode is ON)", 10, 600, S.Aimbot.FOV, bind(S.Aimbot, "FOV"))
 toggle(AimTab, "aim_showfov", "Show FOV Circle", S.Aimbot.ShowFOV, bind(S.Aimbot, "ShowFOV"))
 colorpicker(AimTab, "aim_fovcolor", "FOV Circle Color", S.Aimbot.FOVColor, bind(S.Aimbot, "FOVColor"))
 toggle(AimTab, "aim_team", "Team Check (skip teammates)", S.Aimbot.TeamCheck, bind(S.Aimbot, "TeamCheck"))
@@ -1613,7 +1871,7 @@ button(AimTab, "Clear remote log", function()
 end)
 
 -- Gun tab ---------------------------------------------------------------------
-local GunTab = Window:Tab({ Title = "Gun", Icon = "target" })
+local GunTab = makeTab("Gun", "target")
 
 section(GunTab, "Gun Mods (heuristic: scans the equipped tool for matching field names)")
 toggle(GunTab, "gun_norecoil", "No Recoil", false, bind(S.Gun, "NoRecoil"))
@@ -1705,11 +1963,19 @@ button(GunTab, "Test hit sound (reports if it loaded)", function()
 end)
 
 -- Visual tab ------------------------------------------------------------------
-local VisTab = Window:Tab({ Title = "Visual", Icon = "eye" })
+local VisTab = makeTab("Visual", "eye")
 
 section(VisTab, "ESP")
 toggle(VisTab, "esp_enabled", "Enable ESP (master switch)", false, bind(S.Visual, "Enabled"))
 toggle(VisTab, "esp_boxes", "Boxes", S.Visual.Boxes, bind(S.Visual, "Boxes"))
+dropdown(VisTab, "esp_boxstyle", "Box Style (Drawing mode)", { "Corner", "Full" }, S.Visual.BoxStyle,
+    bind(S.Visual, "BoxStyle"))
+toggle(VisTab, "esp_boxfill", "Box Fill (Drawing mode)", S.Visual.BoxFill, bind(S.Visual, "BoxFill"))
+toggle(VisTab, "esp_skeleton", "Skeleton (Drawing mode)", S.Visual.Skeleton, bind(S.Visual, "Skeleton"))
+toggle(VisTab, "esp_headdot", "Head Dot (Drawing mode)", S.Visual.HeadDot, bind(S.Visual, "HeadDot"))
+toggle(VisTab, "esp_helditem", "Held Item Name", S.Visual.HeldItem, bind(S.Visual, "HeldItem"))
+dropdown(VisTab, "esp_tracerorigin", "Tracer Origin", { "Bottom", "Center", "Top" }, S.Visual.TracerOrigin,
+    bind(S.Visual, "TracerOrigin"))
 toggle(VisTab, "esp_names", "Names", S.Visual.Names, bind(S.Visual, "Names"))
 toggle(VisTab, "esp_health", "Health", S.Visual.Health, bind(S.Visual, "Health"))
 toggle(VisTab, "esp_distance", "Distance", S.Visual.Distance, bind(S.Visual, "Distance"))
@@ -1727,11 +1993,14 @@ slider(VisTab, "esp_yoff", "Drawing Y Offset (if boxes are shifted)", -100, 100,
     bind(S.Visual, "YOffset"))
 
 -- Misc tab --------------------------------------------------------------------
-local MiscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
+local MiscTab = makeTab("Misc", "wrench")
 
 section(MiscTab, "Movement (capped while Safe Mode is ON)")
-toggle(MiscTab, "misc_ws", "WalkSpeed", false, setWalkSpeed)
-slider(MiscTab, "misc_wsval", "WalkSpeed Value", 16, 200, S.Misc.WalkSpeedValue, bind(S.Misc, "WalkSpeedValue"))
+toggle(MiscTab, "misc_ws", "Speed Hack", false, setWalkSpeed)
+dropdown(MiscTab, "misc_wsmethod", "Speed Method (try CFrame if WalkSpeed gets reset by the game)",
+    { "WalkSpeed", "CFrame" }, S.Misc.SpeedMethod, setSpeedMethod)
+slider(MiscTab, "misc_wsval", "Speed Value (Safe Mode caps at 24)", 16, 200, S.Misc.WalkSpeedValue,
+    bind(S.Misc, "WalkSpeedValue"))
 toggle(MiscTab, "misc_jp", "JumpPower", false, setJumpPower)
 slider(MiscTab, "misc_jpval", "JumpPower Value", 50, 300, S.Misc.JumpPowerValue, bind(S.Misc, "JumpPowerValue"))
 riskyToggle(MiscTab, "misc_infjump", "Infinite Jump", S.Misc, "InfiniteJump")
@@ -1742,8 +2011,19 @@ toggle(MiscTab, "misc_fov", "Camera FOV", false, setCameraFOV)
 slider(MiscTab, "misc_fovval", "Camera FOV Value", 40, 120, S.Misc.FOVValue, bind(S.Misc, "FOVValue"))
 toggle(MiscTab, "misc_afk", "Anti-AFK", S.Misc.AntiAFK, bind(S.Misc, "AntiAFK"))
 
+section(MiscTab, "Vehicle")
+toggle(MiscTab, "misc_rainbow", "Rainbow Car Color (client-side, sit in a car)", false, function(v)
+    S.Misc.RainbowCar = v
+    if not v then carRestore() end
+end)
+slider(MiscTab, "misc_rainbowspeed", "Rainbow Speed", 1, 50, S.Misc.RainbowSpeed, bind(S.Misc, "RainbowSpeed"))
+toggle(MiscTab, "misc_rainbowall", "Also paint glass / wheels / lights", S.Misc.RainbowAll, function(v)
+    S.Misc.RainbowAll = v
+    carRestore() -- rebuild the part list on the next tick
+end)
+
 -- Settings tab ----------------------------------------------------------------
-local SetTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+local SetTab = makeTab("Settings", "settings")
 
 section(SetTab, "Safe Mode (reduces obvious signals, no ban guarantee)")
 toggle(SetTab, "safe_mode",
@@ -1791,6 +2071,14 @@ section(SetTab, "Script")
 button(SetTab, "Unload Angelhub", Unload)
 
 pcall(function() Window:SelectTab(1) end)
+
+if #uiErrors > 0 then
+    local report = table.concat(uiErrors, "\n")
+    print("[Angelhub] " .. #uiErrors .. " UI element(s) failed to build:\n" .. report)
+    if type(setclipboard) == "function" then pcall(setclipboard, report) end
+    notify(string.format("%d menu element(s) failed to build (WindUI API mismatch). Details printed%s.", #uiErrors,
+        type(setclipboard) == "function" and " and copied" or ""), 10)
+end
 
 notify("Angelhub loaded" .. (IS_MOBILE and " (mobile mode)." or "."))
 notify("Safe Mode is ON: it caps values and blocks Noclip, Inf Jump, Rapid Fire, Inf Ammo. Toggle in Settings.", 8)

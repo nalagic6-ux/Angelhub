@@ -1,19 +1,18 @@
 --[[
-    Angelhub - Emergency Hamburg (Roblox) - PC + Mobile (Arceus X Neo) build
+    Angelhub - Emergency Hamburg (Roblox) - PC + Mobile (Delta / Arceus X Neo style executors)
     UI library: WindUI (Footagesus)
-    Tabs: Aimbot (with Silent Aim), Visual, Misc, Settings
+    Tabs: Aimbot (+ Silent Aim), Visual, Misc, Settings
 
     STATUS: written without access to the game or an executor. Untested.
 
-    Mobile changes:
-      * No mouse: aim reference point is the screen center, aim is triggered by an on-screen AIM button
-        (Hold or Toggle) or by "Always Aim".
-      * FOV circles fall back to UI frames when the executor has no Drawing API.
-      * ESP falls back to BillboardGui text + SelectionBox boxes + Highlight chams when there is no
-        Drawing API (no tracers or health bar in that mode).
-      * GUIs are parented to gethui()/CoreGui, or PlayerGui if neither is writable.
-      * Silent Aim still needs hookmetamethod + newcclosure + checkcaller + getnamecallmethod.
-        If the executor lacks them, the toggle is refused with a notification.
+    Aimbot has NO on-screen button. Aim modes:
+      Auto           - aims whenever a valid target is inside the FOV circle (default on mobile)
+      While Touching - aims only while a finger is on the game view (camera drag / fire touch)
+      Key (PC)       - hold a key (default on PC)
+
+    Silent Aim redirects Mouse.Hit/Target/UnitRay, Camera ray helpers, Workspace rays, and (optionally)
+    one RemoteEvent/RemoteFunction you pick from the built-in remote logger. The game's real hit
+    path is unknown, so the logger exists to find it. Hooks are installed lazily on first use.
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -46,10 +45,8 @@ if type(Drawing) == "table" and type(Drawing.new) == "function" then
     HAS_DRAWING = pcall(function() Drawing.new("Line"):Remove() end)
 end
 
-local HAS_HOOK = type(hookmetamethod) == "function"
-    and type(newcclosure) == "function"
-    and type(checkcaller) == "function"
-    and type(getnamecallmethod) == "function"
+local HAS_CHECKCALLER = type(checkcaller) == "function"
+local HAS_HOOK = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function"
 
 local function resolveGuiParent()
     if type(gethui) == "function" then
@@ -66,29 +63,36 @@ local function resolveGuiParent()
 end
 local GuiParent = resolveGuiParent()
 
--- Silent aim only redirects rays at least this long (studs). Heuristic: gun rays are long,
--- ground/ledge checks made by game scripts are short. UNCALIBRATED for Emergency Hamburg.
-local MIN_SILENT_RAY_LENGTH = 50
-
 --------------------------------------------------------------------------------
 -- Settings (single source of truth for every feature)
 --------------------------------------------------------------------------------
 local S = {
     Aimbot = {
-        Enabled = false, Key = "Right Mouse", Part = "Head", AlwaysOn = false,
-        Strength = 35,          -- 1..100, share of the angle closed per frame
+        Enabled = false,
+        Mode = IS_MOBILE and "Auto" or "Key (PC)",
+        Key = "Right Mouse",
+        Part = "Head",
+        Strength = 35,       -- 1..100, share of the remaining angle closed per 1/60 s
+        Prediction = 0,      -- milliseconds of target velocity added to the aim point
+        Sticky = true,       -- keep the current target until it leaves 1.4x FOV / dies / is hidden
         FOV = 120, ShowFOV = true, FOVColor = Color3.fromRGB(255, 255, 255),
-        TeamCheck = true, WallCheck = true, MaxDistance = 500,
+        TeamCheck = false, WallCheck = true, MaxDistance = 500,
     },
     Silent = {
-        Enabled = false, Part = "Head", HitChance = 100,
+        Enabled = false, Part = "Head", HitChance = 100, Prediction = 0,
         FOV = 150, ShowFOV = true, FOVColor = Color3.fromRGB(255, 80, 80),
-        TeamCheck = true, WallCheck = true, MaxDistance = 500,
+        TeamCheck = false, WallCheck = true, MaxDistance = 500,
+        MinRayLength = 20,   -- studs; shorter Workspace rays are left alone (UNCALIBRATED)
+        LogRemotes = false,
+        RemoteRedirect = false,
+        RemoteArgIndex = 0,  -- 0 = every Vector3/CFrame argument, N = only argument N (also handles Instances)
     },
     Visual = {
         Enabled = false, Boxes = true, Names = true, Health = true, Distance = true,
-        Tracers = false, Chams = false, TeamCheck = true, UseTeamColor = false,
-        MaxDistance = 1000, Color = Color3.fromRGB(255, 60, 60),
+        Tracers = false, Chams = false, TeamCheck = false, UseTeamColor = false,
+        MaxDistance = 1500, Color = Color3.fromRGB(255, 60, 60),
+        ForceGui = false,    -- use BillboardGui/SelectionBox even if Drawing exists
+        YOffset = 0,         -- pixel shift for Drawing objects if they render offset on your executor
     },
     Misc = {
         WalkSpeed = false, WalkSpeedValue = 24,
@@ -96,11 +100,6 @@ local S = {
         InfiniteJump = false, Noclip = false,
         FOV = false, FOVValue = 90,
         AntiAFK = true,
-    },
-    Mobile = {
-        AimButton = IS_MOBILE, Mode = "Hold", -- "Hold" or "Toggle"
-        X = 85, Y = 50,                       -- button position, percent of screen
-        Size = 72,                            -- pixels
     },
 }
 
@@ -114,19 +113,31 @@ local AimKeys = {
 }
 
 --------------------------------------------------------------------------------
--- Lifetime bookkeeping
+-- Lifetime bookkeeping + error isolation
 --------------------------------------------------------------------------------
 local Connections = {}
 local Unloaded = false
 local Window -- WindUI window, assigned below
+local notify = nil -- assigned after WindUI loads
 
 local function track(conn)
     table.insert(Connections, conn)
     return conn
 end
 
+-- Runs one feature step; a failure disables nothing else and is reported once.
+local warned = {}
+local function safe(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and not warned[name] then
+        warned[name] = true
+        warn("[Angelhub] " .. name .. " error: " .. tostring(err))
+        if notify then notify(name .. " error: " .. tostring(err), 8) end
+    end
+end
+
 --------------------------------------------------------------------------------
--- Helpers
+-- Targeting helpers
 --------------------------------------------------------------------------------
 local function isAlive(char)
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -160,42 +171,75 @@ end
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
+local inInternal = false -- true while OUR code raycasts, so the silent-aim hooks never touch it
+
 local function isVisible(part)
     local origin = Camera.CFrame.Position
     local ignore = { Camera }
     if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
     rayParams.FilterDescendantsInstances = ignore
-    local result = Workspace:Raycast(origin, part.Position - origin, rayParams)
+    inInternal = true
+    -- plain call (not ':'), so the __namecall hook is not even involved
+    local ok, result = pcall(Workspace.Raycast, Workspace, origin, part.Position - origin, rayParams)
+    inInternal = false
+    if not ok then return true end
     return result == nil or result.Instance:IsDescendantOf(part.Parent)
 end
 
--- Returns the target BasePart closest to `point` inside `fov` pixels, or nil.
-local function getClosestTarget(point, fov, partName, wallCheck, teamCheck, maxDistance)
-    local best, bestDist = nil, fov
-    local camPos = Camera.CFrame.Position
+local function partOf(plr, partName, teamCheck)
+    if not isEnemy(plr, teamCheck) then return nil end
+    local char = plr.Character
+    if not char then return nil end
+    if not (isAlive(char)) then return nil end
+    local part = getPart(char, partName)
+    if part and part:IsA("BasePart") then return part end
+    return nil
+end
+
+-- Returns pixel distance to `point` when the part is a valid target, else nil.
+local function checkPart(part, point, fov, wallCheck, maxDistance)
+    local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+    if not onScreen then return nil end
+    local d = (Vector2.new(sp.X, sp.Y) - point).Magnitude
+    if d > fov then return nil end
+    if (part.Position - Camera.CFrame.Position).Magnitude > maxDistance then return nil end
+    if wallCheck and not isVisible(part) then return nil end
+    return d
+end
+
+local function getClosestTarget(point, cfg)
+    local best, bestPlr, bestDist = nil, nil, cfg.FOV
     for _, plr in ipairs(Players:GetPlayers()) do
-        if isEnemy(plr, teamCheck) then
-            local char = plr.Character
-            local alive = isAlive(char)
-            local part = alive and getPart(char, partName)
-            if part and part:IsA("BasePart") then
-                local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
-                if onScreen then
-                    local d = (Vector2.new(sp.X, sp.Y) - point).Magnitude
-                    if d < bestDist
-                        and (part.Position - camPos).Magnitude <= maxDistance
-                        and (not wallCheck or isVisible(part)) then
-                        best, bestDist = part, d
-                    end
-                end
-            end
+        local part = partOf(plr, cfg.Part, cfg.TeamCheck)
+        if part then
+            local d = checkPart(part, point, bestDist, cfg.WallCheck, cfg.MaxDistance)
+            if d then best, bestPlr, bestDist = part, plr, d end
         end
     end
-    return best
+    return best, bestPlr
+end
+
+-- state = { Player = <locked player or nil> }
+local function acquire(state, point, cfg, sticky)
+    if sticky and state.Player then
+        local part = partOf(state.Player, cfg.Part, cfg.TeamCheck)
+        if part and checkPart(part, point, cfg.FOV * 1.4, cfg.WallCheck, cfg.MaxDistance) then
+            return part
+        end
+        state.Player = nil
+    end
+    local part, plr = getClosestTarget(point, cfg)
+    state.Player = plr
+    return part
+end
+
+local function predicted(part, ms)
+    if ms <= 0 then return part.Position end
+    return part.Position + part.AssemblyLinearVelocity * (ms / 1000)
 end
 
 --------------------------------------------------------------------------------
--- Overlay ScreenGui (FOV circle fallback + mobile AIM button)
+-- Overlay ScreenGui (FOV circle fallback)
 --------------------------------------------------------------------------------
 local Overlay = Instance.new("ScreenGui")
 Overlay.Name = "AngelhubOverlay"
@@ -214,7 +258,7 @@ local function newFOVCircle()
         return {
             Update = function(visible, pos, radius, color)
                 c.Visible = visible
-                c.Position = pos
+                c.Position = pos + Vector2.new(0, S.Visual.YOffset)
                 c.Radius = radius
                 c.Color = color
             end,
@@ -249,88 +293,59 @@ local AimCircle = newFOVCircle()
 local SilentCircle = newFOVCircle()
 
 --------------------------------------------------------------------------------
--- Aim input state: keyboard/mouse key, on-screen button, latch, always-on
+-- Aim activation: Auto / While Touching / Key (PC)   (no on-screen button)
 --------------------------------------------------------------------------------
-local aimHeld = false       -- PC key held
-local buttonHeld = false    -- on-screen button held (Hold mode)
-local aimLatched = false    -- on-screen button toggled on (Toggle mode)
-local buttonInput = nil     -- the input object that is holding the button
-
-local function isAiming()
-    return aimHeld or buttonHeld or aimLatched or S.Aimbot.AlwaysOn
-end
-
-local function releaseAim()
-    aimHeld, buttonHeld, aimLatched, buttonInput = false, false, false, nil
-end
+local aimHeld = false
+local activeTouches = {} -- [InputObject] = true, only touches the GUI did not consume
+local touchCount = 0
 
 local function matchesAimKey(input)
     local key = AimKeys[S.Aimbot.Key]
     return key ~= nil and (input.UserInputType == key or input.KeyCode == key)
 end
 
+local function isAiming()
+    local mode = S.Aimbot.Mode
+    if mode == "Auto" then return true end
+    if mode == "While Touching" then return touchCount > 0 end
+    return aimHeld
+end
+
+local function releaseAim()
+    aimHeld = false
+    activeTouches = {}
+    touchCount = 0
+end
+
 track(UserInputService.InputBegan:Connect(function(input, processed)
-    if not processed and matchesAimKey(input) then aimHeld = true end
+    if processed then return end
+    if input.UserInputType == Enum.UserInputType.Touch and not activeTouches[input] then
+        activeTouches[input] = true
+        touchCount = touchCount + 1
+    end
+    if matchesAimKey(input) then aimHeld = true end
 end))
 track(UserInputService.InputEnded:Connect(function(input)
+    if activeTouches[input] then
+        activeTouches[input] = nil
+        touchCount = math.max(touchCount - 1, 0)
+    end
     if matchesAimKey(input) then aimHeld = false end
-    if buttonInput ~= nil and input == buttonInput then
-        buttonHeld = false
-        buttonInput = nil
-    end
 end))
-track(UserInputService.WindowFocusReleased:Connect(function()
-    aimHeld, buttonHeld, buttonInput = false, false, nil
-end))
-
-local AimButton = Instance.new("TextButton")
-AimButton.Name = "AimButton"
-AimButton.AnchorPoint = Vector2.new(0.5, 0.5)
-AimButton.AutoButtonColor = false
-AimButton.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
-AimButton.BackgroundTransparency = 0.25
-AimButton.Font = Enum.Font.GothamBold
-AimButton.Text = "AIM"
-AimButton.TextSize = 18
-AimButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-AimButton.Visible = false
-do
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(1, 0)
-    corner.Parent = AimButton
-    local stroke = Instance.new("UIStroke")
-    stroke.Thickness = 2
-    stroke.Color = Color3.fromRGB(255, 255, 255)
-    stroke.Parent = AimButton
-end
-AimButton.Parent = Overlay
-
-track(AimButton.InputBegan:Connect(function(input)
-    local t = input.UserInputType
-    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then return end
-    if S.Mobile.Mode == "Toggle" then
-        aimLatched = not aimLatched
-    else
-        buttonHeld = true
-        buttonInput = input
-    end
-end))
-
-local function updateAimButton()
-    local M = S.Mobile
-    AimButton.Visible = M.AimButton and S.Aimbot.Enabled
-    AimButton.Position = UDim2.fromScale(M.X / 100, M.Y / 100)
-    AimButton.Size = UDim2.fromOffset(M.Size, M.Size)
-    local active = buttonHeld or aimLatched
-    AimButton.BackgroundColor3 = active and Color3.fromRGB(200, 40, 40) or Color3.fromRGB(30, 30, 30)
-end
+track(UserInputService.WindowFocusReleased:Connect(releaseAim))
 
 --------------------------------------------------------------------------------
--- Silent aim (metamethod hooks, gated by S.Silent.Enabled and SilentTarget)
+-- Silent aim: hooks (installed lazily), remote logger, remote redirect
 --------------------------------------------------------------------------------
-local SilentTarget = nil
+local SilentTarget = nil  -- BasePart
+local SilentPos = nil     -- Vector3 (with prediction applied)
 local HOOKS_OK = false
+local hooksTried = false
 local oldIndex, oldNamecall
+
+local RedirectRemote = nil
+local RemoteLog = {}   -- [remote] = { [signature] = entry }
+local RemoteList = {}  -- array of entries { Remote, Sig, Count }
 
 local RayMethods = {
     Raycast = true,
@@ -344,83 +359,203 @@ local function silentRoll()
     return chance >= 100 or math.random(1, 100) <= chance
 end
 
-if HAS_HOOK then
+local function isOurCall()
+    if inInternal then return true end
+    return HAS_CHECKCALLER and checkcaller() or false
+end
+
+local function logRemote(remote, args)
+    local types = {}
+    for i = 1, args.n do types[i] = typeof(args[i]) end
+    local sig = table.concat(types, ",")
+    local byRemote = RemoteLog[remote]
+    if not byRemote then
+        byRemote = {}
+        RemoteLog[remote] = byRemote
+    end
+    local e = byRemote[sig]
+    if not e then
+        if #RemoteList >= 80 then return end
+        e = { Remote = remote, Sig = sig, Count = 0 }
+        byRemote[sig] = e
+        table.insert(RemoteList, e)
+    end
+    e.Count = e.Count + 1
+end
+
+-- Rewrites aim-related arguments in place. Returns true when something changed.
+local function redirectArgs(args)
+    local idx = S.Silent.RemoteArgIndex
+    local first, last = 1, args.n
+    if idx > 0 then first, last = idx, math.min(idx, args.n) end
+    local changed = false
+    for i = first, last do
+        local v = args[i]
+        local t = typeof(v)
+        if t == "Vector3" then
+            if v.Magnitude > 1.5 then
+                args[i] = SilentPos                       -- looks like a position
+                changed = true
+            else
+                local delta = SilentPos - Camera.CFrame.Position -- looks like a direction
+                if delta.Magnitude > 0 then
+                    args[i] = delta.Unit
+                    changed = true
+                end
+            end
+        elseif t == "CFrame" then
+            args[i] = CFrame.new(SilentPos)
+            changed = true
+        elseif t == "Instance" and idx > 0 and SilentTarget then
+            local ok, isPart = pcall(function() return v:IsA("BasePart") end)
+            if ok and isPart then
+                args[i] = SilentTarget
+                changed = true
+            else
+                local okH, isHum = pcall(function() return v:IsA("Humanoid") end)
+                if okH and isHum and SilentTarget.Parent then
+                    local hum = SilentTarget.Parent:FindFirstChildOfClass("Humanoid")
+                    if hum then
+                        args[i] = hum
+                        changed = true
+                    end
+                end
+            end
+        end
+    end
+    return changed
+end
+
+local function installHooks()
+    if hooksTried then return HOOKS_OK end
+    hooksTried = true
+    if not HAS_HOOK then return false end
+
+    local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
+
+    local function callOld(self, method, ...)
+        if type(setnamecallmethod) == "function" then setnamecallmethod(method) end
+        return oldNamecall(self, ...)
+    end
+
     local ok, err = pcall(function()
-        oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
-            if SilentTarget and S.Silent.Enabled and self == Mouse
+        oldIndex = hookmetamethod(game, "__index", wrap(function(self, key)
+            if SilentPos and S.Silent.Enabled and self == Mouse
                 and (key == "Hit" or key == "Target" or key == "UnitRay")
-                and not checkcaller() and silentRoll() then
-                if key == "Hit" then return SilentTarget.CFrame end
+                and not isOurCall() and silentRoll() then
+                if key == "Hit" then return CFrame.new(SilentPos) end
                 if key == "Target" then return SilentTarget end
                 local origin = Camera.CFrame.Position
-                local delta = SilentTarget.Position - origin
+                local delta = SilentPos - origin
                 if delta.Magnitude > 0 then return Ray.new(origin, delta.Unit) end
             end
             return oldIndex(self, key)
         end))
 
-        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
             local method = getnamecallmethod()
 
-            -- Camera ray helpers (common on mobile: gun scripts aim from the screen center)
-            if SilentTarget and S.Silent.Enabled and self == Camera
-                and (method == "ViewportPointToRay" or method == "ScreenPointToRay")
-                and not checkcaller() and silentRoll() then
-                local r = oldNamecall(self, ...)
-                local delta = SilentTarget.Position - r.Origin
-                if delta.Magnitude > 0 then
-                    return Ray.new(r.Origin, delta.Unit * r.Direction.Magnitude)
+            -- Remotes: logger + optional redirect of the chosen remote
+            if method == "FireServer" or method == "InvokeServer" then
+                local wantLog = S.Silent.LogRemotes
+                local wantRedirect = S.Silent.RemoteRedirect and SilentPos ~= nil
+                    and RedirectRemote ~= nil and self == RedirectRemote
+                if (wantLog or wantRedirect) and not isOurCall() then
+                    local args = table.pack(...)
+                    if wantLog then logRemote(self, args) end
+                    if wantRedirect and silentRoll() and redirectArgs(args) then
+                        return callOld(self, method, table.unpack(args, 1, args.n))
+                    end
                 end
-                return r
+                return callOld(self, method, ...)
             end
 
-            if SilentTarget and S.Silent.Enabled and self == Workspace and RayMethods[method]
-                and not checkcaller() then
-                local args = table.pack(...)
-                local first = args[1]
-                local changed = false
-                if method == "Raycast" then
-                    local dir = args[2]
-                    if typeof(first) == "Vector3" and typeof(dir) == "Vector3"
-                        and dir.Magnitude >= MIN_SILENT_RAY_LENGTH and silentRoll() then
-                        local delta = SilentTarget.Position - first
+            if SilentPos and S.Silent.Enabled then
+                -- Camera ray helpers (gun scripts that aim from the screen center)
+                if self == Camera and (method == "ViewportPointToRay" or method == "ScreenPointToRay")
+                    and not isOurCall() and silentRoll() then
+                    local r = callOld(self, method, ...)
+                    local delta = SilentPos - r.Origin
+                    if delta.Magnitude > 0 then
+                        return Ray.new(r.Origin, delta.Unit * r.Direction.Magnitude)
+                    end
+                    return r
+                end
+
+                -- Workspace raycasts
+                if self == Workspace and RayMethods[method] and not isOurCall() then
+                    local args = table.pack(...)
+                    local first = args[1]
+                    local minLen = S.Silent.MinRayLength
+                    local changed = false
+                    if method == "Raycast" then
+                        local dir = args[2]
+                        if typeof(first) == "Vector3" and typeof(dir) == "Vector3"
+                            and dir.Magnitude >= minLen and silentRoll() then
+                            local delta = SilentPos - first
+                            if delta.Magnitude > 0 then
+                                args[2] = delta.Unit * dir.Magnitude
+                                changed = true
+                            end
+                        end
+                    elseif typeof(first) == "Ray" and first.Direction.Magnitude >= minLen
+                        and silentRoll() then
+                        local delta = SilentPos - first.Origin
                         if delta.Magnitude > 0 then
-                            args[2] = delta.Unit * dir.Magnitude
+                            args[1] = Ray.new(first.Origin, delta.Unit * first.Direction.Magnitude)
                             changed = true
                         end
                     end
-                elseif typeof(first) == "Ray" and first.Direction.Magnitude >= MIN_SILENT_RAY_LENGTH
-                    and silentRoll() then
-                    local delta = SilentTarget.Position - first.Origin
-                    if delta.Magnitude > 0 then
-                        args[1] = Ray.new(first.Origin, delta.Unit * first.Direction.Magnitude)
-                        changed = true
+                    if changed then
+                        return callOld(self, method, table.unpack(args, 1, args.n))
                     end
                 end
-                if changed then
-                    return oldNamecall(self, table.unpack(args, 1, args.n))
-                end
             end
-            return oldNamecall(self, ...)
+
+            return callOld(self, method, ...)
         end))
     end)
 
     if ok then
         HOOKS_OK = true
     else
-        warn("[Angelhub] Silent aim hooks failed: " .. tostring(err))
+        warn("[Angelhub] Hook install failed: " .. tostring(err))
         -- roll back a half-installed hook set
         if oldIndex then pcall(hookmetamethod, game, "__index", oldIndex) end
         if oldNamecall then pcall(hookmetamethod, game, "__namecall", oldNamecall) end
+        oldIndex, oldNamecall = nil, nil
     end
+    return HOOKS_OK
+end
+
+local function remotePath(remote)
+    local ok, path = pcall(function() return remote:GetFullName() end)
+    if ok and path then return path end
+    return tostring(remote)
+end
+
+local function buildRemoteLabels()
+    local sorted = {}
+    for _, e in ipairs(RemoteList) do table.insert(sorted, e) end
+    table.sort(sorted, function(a, b) return a.Count > b.Count end)
+    local labels, map = {}, {}
+    for i = 1, math.min(#sorted, 40) do
+        local e = sorted[i]
+        local label = string.format("%d) %s (%s) x%d", i, remotePath(e.Remote),
+            e.Sig == "" and "no args" or e.Sig, e.Count)
+        table.insert(labels, label)
+        map[label] = e
+    end
+    return labels, map
 end
 
 --------------------------------------------------------------------------------
--- ESP: Drawing path, GUI-instance fallback path, and chams (Highlight)
+-- ESP: Drawing path, GUI-instance fallback path, chams (Highlight)
 --------------------------------------------------------------------------------
 local ESPObjects = {}   -- Drawing objects per player
-local Fallback = {}     -- BillboardGui/SelectionBox per player (no-Drawing mode)
+local Fallback = {}     -- BillboardGui/SelectionBox per player
 local Chams = {}        -- Highlight per player
+local lastDrawingMode = nil
 
 local function newESP()
     local box = Drawing.new("Square")
@@ -479,6 +614,11 @@ local function newFallback()
     return { Gui = gui, Label = label, Box = box }
 end
 
+local function hideFallback(f)
+    f.Gui.Enabled = false
+    f.Box.Adornee = nil
+end
+
 local function removeFallback(f)
     pcall(function() f.Gui:Destroy() end)
     pcall(function() f.Box:Destroy() end)
@@ -500,6 +640,7 @@ end
 
 local function drawESP(o, plr, hum, root, head, dist, color, viewport)
     local V = S.Visual
+    local off = Vector2.new(0, V.YOffset)
     local top = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
     local bottom = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
     if top.Z <= 0 or bottom.Z <= 0 then
@@ -513,28 +654,28 @@ local function drawESP(o, plr, hum, root, head, dist, color, viewport)
     local y = math.min(top.Y, bottom.Y)
 
     o.Box.Size = Vector2.new(width, height)
-    o.Box.Position = Vector2.new(x, y)
+    o.Box.Position = Vector2.new(x, y) + off
     o.Box.Color = color
     o.Box.Visible = V.Boxes
 
     o.Name.Text = plr.DisplayName
-    o.Name.Position = Vector2.new(top.X, y - 16)
+    o.Name.Position = Vector2.new(top.X, y - 16) + off
     o.Name.Color = color
     o.Name.Visible = V.Names
 
     o.Info.Text = string.format("%d studs", math.floor(dist))
-    o.Info.Position = Vector2.new(top.X, y + height + 2)
+    o.Info.Position = Vector2.new(top.X, y + height + 2) + off
     o.Info.Color = color
     o.Info.Visible = V.Distance
 
     local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-    o.Health.From = Vector2.new(x - 4, y + height)
-    o.Health.To = Vector2.new(x - 4, y + height - height * frac)
+    o.Health.From = Vector2.new(x - 4, y + height) + off
+    o.Health.To = Vector2.new(x - 4, y + height - height * frac) + off
     o.Health.Color = Color3.fromRGB(255, 0, 0):Lerp(Color3.fromRGB(0, 255, 0), frac)
     o.Health.Visible = V.Health
 
-    o.Tracer.From = Vector2.new(viewport.X / 2, viewport.Y)
-    o.Tracer.To = Vector2.new(bottom.X, bottom.Y)
+    o.Tracer.From = Vector2.new(viewport.X / 2, viewport.Y) + off
+    o.Tracer.To = Vector2.new(bottom.X, bottom.Y) + off
     o.Tracer.Color = color
     o.Tracer.Visible = V.Tracers
 end
@@ -542,10 +683,7 @@ end
 local function updateFallback(plr, char, hum, head, dist, color)
     local f = Fallback[plr]
     if not char then
-        if f then
-            f.Gui.Enabled = false
-            f.Box.Adornee = nil
-        end
+        if f then hideFallback(f) end
         return
     end
     if not f then
@@ -571,6 +709,14 @@ end
 local function updateVisuals()
     local V = S.Visual
     local viewport = Camera.ViewportSize
+    local usingDrawing = HAS_DRAWING and not V.ForceGui
+
+    if usingDrawing ~= lastDrawingMode then
+        lastDrawingMode = usingDrawing
+        for _, o in pairs(ESPObjects) do hideESP(o) end
+        for _, f in pairs(Fallback) do hideFallback(f) end
+    end
+
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local char, hum, root, head, dist = getESPInfo(plr)
@@ -595,8 +741,8 @@ local function updateVisuals()
                 h.Enabled = false
             end
 
-            -- labels / boxes
-            if HAS_DRAWING then
+            -- labels / boxes / bars
+            if usingDrawing then
                 local o = ESPObjects[plr]
                 if char then
                     if not o then
@@ -624,41 +770,55 @@ track(Players.PlayerRemoving:Connect(function(plr)
 end))
 
 --------------------------------------------------------------------------------
--- Main frame function (runs just after the default camera update)
+-- Frame steps
 --------------------------------------------------------------------------------
+local aimState = { Player = nil }
+local silentState = { Player = nil }
+
+local function stepCircles(point)
+    local A, Si = S.Aimbot, S.Silent
+    AimCircle.Update(A.Enabled and A.ShowFOV, point, A.FOV, A.FOVColor)
+    SilentCircle.Update(Si.Enabled and Si.ShowFOV, point, Si.FOV, Si.FOVColor)
+end
+
+local function stepAimbot(point, dt)
+    local A = S.Aimbot
+    if not (A.Enabled and isAiming()) then
+        aimState.Player = nil
+        return
+    end
+    local part = acquire(aimState, point, A, A.Sticky)
+    if not part then return end
+    local goal = CFrame.lookAt(Camera.CFrame.Position, predicted(part, A.Prediction))
+    local s = math.clamp(A.Strength / 100, 0.01, 1)
+    local alpha = 1 - (1 - s) ^ (dt * 60) -- frame-rate independent smoothing
+    Camera.CFrame = Camera.CFrame:Lerp(goal, math.clamp(alpha, 0, 1))
+end
+
+local function stepSilent(point)
+    local Si = S.Silent
+    if Si.Enabled and HOOKS_OK then
+        SilentTarget = acquire(silentState, point, Si, true)
+        SilentPos = SilentTarget and predicted(SilentTarget, Si.Prediction) or nil
+    else
+        SilentTarget, SilentPos = nil, nil
+        silentState.Player = nil
+    end
+end
+
 local RENDER_NAME = "Angelhub_Main"
 
-local function onFrame()
+local function onFrame(dt)
     if Unloaded then return end
     Camera = Workspace.CurrentCamera
     if not Camera then return end
 
     local point = getAimPoint()
-    local A, Si, M = S.Aimbot, S.Silent, S.Misc
-
-    AimCircle.Update(A.Enabled and A.ShowFOV, point, A.FOV, A.FOVColor)
-    SilentCircle.Update(Si.Enabled and Si.ShowFOV, point, Si.FOV, Si.FOVColor)
-    updateAimButton()
-
-    -- Aimbot: smooth camera rotation toward the target while aiming is active
-    if A.Enabled and isAiming() then
-        local part = getClosestTarget(point, A.FOV, A.Part, A.WallCheck, A.TeamCheck, A.MaxDistance)
-        if part then
-            local goal = CFrame.lookAt(Camera.CFrame.Position, part.Position)
-            Camera.CFrame = Camera.CFrame:Lerp(goal, math.clamp(A.Strength / 100, 0.01, 1))
-        end
-    end
-
-    -- Silent aim target selection (consumed by the hooks)
-    if Si.Enabled and HOOKS_OK then
-        SilentTarget = getClosestTarget(point, Si.FOV, Si.Part, Si.WallCheck, Si.TeamCheck, Si.MaxDistance)
-    else
-        SilentTarget = nil
-    end
-
-    if M.FOV then Camera.FieldOfView = M.FOVValue end
-
-    updateVisuals()
+    safe("fov circles", stepCircles, point)
+    safe("aimbot", stepAimbot, point, dt)
+    safe("silent aim target", stepSilent, point)
+    safe("visuals", updateVisuals)
+    if S.Misc.FOV then Camera.FieldOfView = S.Misc.FOVValue end
 end
 
 RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Camera.Value + 1, onFrame)
@@ -742,8 +902,10 @@ local function Unload()
     Unloaded = true
 
     S.Aimbot.Enabled = false
-    S.Silent.Enabled = false -- hooks stay installed but become pass-through
-    SilentTarget = nil
+    S.Silent.Enabled = false -- hooks stay installed (if they were) but become pass-through
+    S.Silent.LogRemotes = false
+    S.Silent.RemoteRedirect = false
+    SilentTarget, SilentPos, RedirectRemote = nil, nil, nil
     releaseAim()
 
     pcall(RunService.UnbindFromRenderStep, RunService, RENDER_NAME)
@@ -770,19 +932,34 @@ local function Unload()
     env.Angelhub = nil
 end
 
+env.Angelhub = { Unload = Unload }
+
 --------------------------------------------------------------------------------
 -- WindUI
 --------------------------------------------------------------------------------
-local okUI, WindUI = pcall(function()
-    return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
-end)
-if not okUI or type(WindUI) ~= "table" then
-    warn("[Angelhub] Could not load WindUI: " .. tostring(WindUI))
-    Unload()
-    return
+local WindUI
+do
+    local urls = {
+        "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+        "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+    }
+    local lastErr
+    for _, url in ipairs(urls) do
+        local ok, lib = pcall(function() return loadstring(game:HttpGet(url))() end)
+        if ok and type(lib) == "table" then
+            WindUI = lib
+            break
+        end
+        lastErr = lib
+    end
+    if not WindUI then
+        warn("[Angelhub] Could not load WindUI: " .. tostring(lastErr))
+        Unload()
+        return
+    end
 end
 
-local function notify(content, duration)
+notify = function(content, duration)
     pcall(function()
         WindUI:Notify({ Title = "Angelhub", Content = content, Duration = duration or 4 })
     end)
@@ -870,67 +1047,126 @@ local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
 section(AimTab, "Aimbot")
 toggle(AimTab, "aim_enabled", "Enable Aimbot", false, function(v)
     S.Aimbot.Enabled = v
-    if not v then releaseAim() end
+    if not v then aimState.Player = nil end
 end)
-toggle(AimTab, "aim_always", "Always Aim (no key / button needed)", false, bind(S.Aimbot, "AlwaysOn"))
-dropdown(AimTab, "aim_key", "Aim Key (PC only, hold)",
+dropdown(AimTab, "aim_mode", "Aim Mode (Auto = always, While Touching = finger on screen)",
+    { "Auto", "While Touching", "Key (PC)" }, S.Aimbot.Mode, function(v)
+        S.Aimbot.Mode = v
+        releaseAim()
+    end)
+dropdown(AimTab, "aim_key", "Aim Key (PC, Key mode)",
     { "Right Mouse", "Left Mouse", "Q", "E", "Left Shift", "Left Alt" },
     S.Aimbot.Key, function(v) S.Aimbot.Key = v aimHeld = false end)
 dropdown(AimTab, "aim_part", "Target Part", PartList, S.Aimbot.Part, bind(S.Aimbot, "Part"))
 slider(AimTab, "aim_strength", "Strength (higher = snappier)", 1, 100, S.Aimbot.Strength, bind(S.Aimbot, "Strength"))
+slider(AimTab, "aim_pred", "Prediction (ms)", 0, 300, S.Aimbot.Prediction, bind(S.Aimbot, "Prediction"))
+toggle(AimTab, "aim_sticky", "Sticky Target", S.Aimbot.Sticky, bind(S.Aimbot, "Sticky"))
 slider(AimTab, "aim_fov", "FOV (pixels)", 10, 600, S.Aimbot.FOV, bind(S.Aimbot, "FOV"))
 toggle(AimTab, "aim_showfov", "Show FOV Circle", S.Aimbot.ShowFOV, bind(S.Aimbot, "ShowFOV"))
 colorpicker(AimTab, "aim_fovcolor", "FOV Circle Color", S.Aimbot.FOVColor, bind(S.Aimbot, "FOVColor"))
-toggle(AimTab, "aim_team", "Team Check", S.Aimbot.TeamCheck, bind(S.Aimbot, "TeamCheck"))
+toggle(AimTab, "aim_team", "Team Check (skip teammates)", S.Aimbot.TeamCheck, bind(S.Aimbot, "TeamCheck"))
 toggle(AimTab, "aim_wall", "Wall Check", S.Aimbot.WallCheck, bind(S.Aimbot, "WallCheck"))
 slider(AimTab, "aim_dist", "Max Distance (studs)", 50, 2000, S.Aimbot.MaxDistance, bind(S.Aimbot, "MaxDistance"))
 
-section(AimTab, "Mobile AIM Button")
-toggle(AimTab, "mob_button", "Show AIM Button (when Aimbot is on)", S.Mobile.AimButton, function(v)
-    S.Mobile.AimButton = v
-    if not v then buttonHeld, aimLatched, buttonInput = false, false, nil end
-end)
-dropdown(AimTab, "mob_mode", "Button Mode", { "Hold", "Toggle" }, S.Mobile.Mode, function(v)
-    S.Mobile.Mode = v
-    buttonHeld, aimLatched, buttonInput = false, false, nil
-end)
-slider(AimTab, "mob_x", "Button X (% of screen)", 5, 95, S.Mobile.X, bind(S.Mobile, "X"))
-slider(AimTab, "mob_y", "Button Y (% of screen)", 5, 95, S.Mobile.Y, bind(S.Mobile, "Y"))
-slider(AimTab, "mob_size", "Button Size (px)", 40, 140, S.Mobile.Size, bind(S.Mobile, "Size"))
-
 section(AimTab, "Silent Aim")
-toggle(AimTab, "silent_enabled", "Enable Silent Aim", false, function(v)
-    if v and not HOOKS_OK then
+local silentToggle
+silentToggle = toggle(AimTab, "silent_enabled", "Enable Silent Aim", false, function(v)
+    if v and not installHooks() then
         S.Silent.Enabled = false
-        notify("Silent Aim is unavailable: executor has no usable hookmetamethod/newcclosure/checkcaller.", 6)
+        if silentToggle then pcall(function() silentToggle:Set(false) end) end
+        notify("Silent Aim unavailable: hookmetamethod/getnamecallmethod missing or hook install failed.", 7)
         return
     end
     S.Silent.Enabled = v
+    if not v then silentState.Player = nil end
 end)
 dropdown(AimTab, "silent_part", "Target Part", PartList, S.Silent.Part, bind(S.Silent, "Part"))
 slider(AimTab, "silent_hit", "Hit Chance (%)", 1, 100, S.Silent.HitChance, bind(S.Silent, "HitChance"))
+slider(AimTab, "silent_pred", "Prediction (ms)", 0, 300, S.Silent.Prediction, bind(S.Silent, "Prediction"))
 slider(AimTab, "silent_fov", "FOV (pixels)", 10, 600, S.Silent.FOV, bind(S.Silent, "FOV"))
 toggle(AimTab, "silent_showfov", "Show FOV Circle", S.Silent.ShowFOV, bind(S.Silent, "ShowFOV"))
 colorpicker(AimTab, "silent_fovcolor", "FOV Circle Color", S.Silent.FOVColor, bind(S.Silent, "FOVColor"))
-toggle(AimTab, "silent_team", "Team Check", S.Silent.TeamCheck, bind(S.Silent, "TeamCheck"))
+toggle(AimTab, "silent_team", "Team Check (skip teammates)", S.Silent.TeamCheck, bind(S.Silent, "TeamCheck"))
 toggle(AimTab, "silent_wall", "Wall Check", S.Silent.WallCheck, bind(S.Silent, "WallCheck"))
 slider(AimTab, "silent_dist", "Max Distance (studs)", 50, 2000, S.Silent.MaxDistance, bind(S.Silent, "MaxDistance"))
+slider(AimTab, "silent_minray", "Min Ray Length redirected (studs)", 0, 300, S.Silent.MinRayLength, bind(S.Silent, "MinRayLength"))
+
+section(AimTab, "Silent Aim - Remote Finder (use when normal Silent Aim does nothing)")
+toggle(AimTab, "silent_log", "1) Log remotes (then shoot a player)", false, function(v)
+    if v and not installHooks() then
+        S.Silent.LogRemotes = false
+        notify("Remote logging needs hookmetamethod/getnamecallmethod.", 6)
+        return
+    end
+    S.Silent.LogRemotes = v
+end)
+
+local labelMap = {}
+local RemoteDropdown
+local NONE_LABEL = "(none - press Refresh first)"
+
+local function refreshRemoteList()
+    local labels, map = buildRemoteLabels()
+    labelMap = map
+    if #labels == 0 then labels = { NONE_LABEL } end
+    for _, l in ipairs(labels) do print("[Angelhub remote] " .. l) end
+    local ok = RemoteDropdown and pcall(function() RemoteDropdown:Refresh(labels) end)
+    notify(string.format("%d remote signature(s) logged%s.", #RemoteList,
+        ok and "" or " (dropdown refresh unsupported - see console output)"), 5)
+end
+
+button(AimTab, "2) Refresh remote list", refreshRemoteList)
+RemoteDropdown = dropdown(AimTab, "silent_remote", "3) Remote to redirect", { NONE_LABEL }, NONE_LABEL, function(label)
+    local e = labelMap[label]
+    RedirectRemote = e and e.Remote or nil
+end)
+slider(AimTab, "silent_argidx", "Arg index (0 = all Vector3/CFrame args)", 0, 8, S.Silent.RemoteArgIndex,
+    bind(S.Silent, "RemoteArgIndex"))
+toggle(AimTab, "silent_redirect", "4) Redirect chosen remote to target", false, function(v)
+    if v and not installHooks() then
+        S.Silent.RemoteRedirect = false
+        notify("Remote redirect needs hookmetamethod/getnamecallmethod.", 6)
+        return
+    end
+    S.Silent.RemoteRedirect = v
+end)
+button(AimTab, "Copy / print remote log", function()
+    local labels = buildRemoteLabels()
+    local text = table.concat(labels, "\n")
+    print(text)
+    if type(setclipboard) == "function" then
+        pcall(setclipboard, text)
+        notify("Remote log copied and printed.")
+    else
+        notify("Remote log printed to console.")
+    end
+end)
+button(AimTab, "Clear remote log", function()
+    RemoteLog, RemoteList, labelMap, RedirectRemote = {}, {}, {}, nil
+    notify("Remote log cleared.")
+end)
 
 -- Visual tab ------------------------------------------------------------------
 local VisTab = Window:Tab({ Title = "Visual", Icon = "eye" })
 
 section(VisTab, "ESP")
-toggle(VisTab, "esp_enabled", "Enable ESP", false, bind(S.Visual, "Enabled"))
+toggle(VisTab, "esp_enabled", "Enable ESP (master switch)", false, bind(S.Visual, "Enabled"))
 toggle(VisTab, "esp_boxes", "Boxes", S.Visual.Boxes, bind(S.Visual, "Boxes"))
 toggle(VisTab, "esp_names", "Names", S.Visual.Names, bind(S.Visual, "Names"))
 toggle(VisTab, "esp_health", "Health", S.Visual.Health, bind(S.Visual, "Health"))
 toggle(VisTab, "esp_distance", "Distance", S.Visual.Distance, bind(S.Visual, "Distance"))
-toggle(VisTab, "esp_tracers", "Tracers (needs Drawing API)", S.Visual.Tracers, bind(S.Visual, "Tracers"))
+toggle(VisTab, "esp_tracers", "Tracers (Drawing API only)", S.Visual.Tracers, bind(S.Visual, "Tracers"))
 toggle(VisTab, "esp_chams", "Chams (Highlight)", S.Visual.Chams, bind(S.Visual, "Chams"))
 toggle(VisTab, "esp_team", "Team Check (hide teammates)", S.Visual.TeamCheck, bind(S.Visual, "TeamCheck"))
 toggle(VisTab, "esp_teamcolor", "Use Team Color", S.Visual.UseTeamColor, bind(S.Visual, "UseTeamColor"))
 colorpicker(VisTab, "esp_color", "ESP Color", S.Visual.Color, bind(S.Visual, "Color"))
 slider(VisTab, "esp_dist", "Max Distance (studs)", 100, 5000, S.Visual.MaxDistance, bind(S.Visual, "MaxDistance"))
+
+section(VisTab, "Troubleshooting")
+toggle(VisTab, "esp_forcegui", "Force GUI ESP (if Drawing ESP is invisible/broken)", S.Visual.ForceGui,
+    bind(S.Visual, "ForceGui"))
+slider(VisTab, "esp_yoff", "Drawing Y Offset (if boxes are shifted)", -100, 100, S.Visual.YOffset,
+    bind(S.Visual, "YOffset"))
 
 -- Misc tab --------------------------------------------------------------------
 local MiscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
@@ -985,15 +1221,13 @@ button(SetTab, "Unload Angelhub", Unload)
 
 pcall(function() Window:SelectTab(1) end)
 
-env.Angelhub = { Unload = Unload }
-
 notify("Angelhub loaded" .. (IS_MOBILE and " (mobile mode)." or "."))
 if IS_MOBILE then
-    notify("Mobile: aim uses the screen center. Enable Aimbot, then use the AIM button or Always Aim.", 7)
+    notify("Mobile: aim point is the screen center. Aim Mode 'Auto' needs no button.", 7)
 end
 if not HAS_DRAWING then
     notify("No Drawing API: using GUI fallbacks (no tracers, no health bar).", 7)
 end
-if not HOOKS_OK then
-    notify("Silent Aim hooks unavailable on this executor.", 6)
+if not HAS_HOOK then
+    notify("hookmetamethod/getnamecallmethod missing: Silent Aim and Remote Finder are unavailable.", 7)
 end

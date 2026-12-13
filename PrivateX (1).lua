@@ -1,0 +1,2434 @@
+--[[
+    Private X | Criminality | mobile-first
+    Single file: LinoriaLib menu + ESP (box, health bar, name, bounty).
+    No Drawing library needed: ESP is screen-space Frames in a ScreenGui.
+]]
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local HttpService      = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+
+--------------------------------------------------------------------------------
+-- Config: every game-dependent value lives here.
+-- Bounty: UNSET until you find where the game stores it (see recipe in notes).
+--   Source = "Leaderstats" | "PlayerValue" | "Attribute" | "CharacterAttribute"
+--   Name   = name of the leaderstat / child Value / attribute
+-- nil means "unknown", never 0.
+--------------------------------------------------------------------------------
+local Config = {
+    Bounty = {
+        Source = nil,
+        Name   = nil,
+        BarMax = nil, -- number: bounty amount that fills the yellow bar. UNSET = bar drawn full
+    },
+
+    -- Silent aim: "Auto" redirects Mouse.Hit/Target and any workspace ray that
+    -- looks like a shot (long, roughly along the camera). A heuristic, not a
+    -- confirmed gun format for this build. Or force one method:
+    --   "Raycast" | "FindPartOnRay" | "FindPartOnRayWithIgnoreList"
+    --   "FindPartOnRayWithWhitelist" | "MouseHit"
+    --   CallerName = optional script Name; only calls from that script are redirected.
+    SilentAim = {
+        Method     = "Auto",
+        CallerName = nil,
+    },
+
+    -- Loading screen banner: optional direct link to a PNG/JPG. UNSET = built-in
+    -- plain loading screen without the banner. Needs HttpGet, writefile and getcustomasset.
+    LoadingScreen = {
+        BannerUrl = nil,
+    },
+
+    -- Bullet track: no confirmed bullet format for this build, so detection is a
+    -- heuristic (fast-moving BasePart), not a real signature. NamePattern/ClassName
+    -- narrow it once you know the real instance (see the bullet probe in Misc).
+    BulletTrack = {
+        NamePattern = nil, -- Lua pattern matched against the part's Name; nil = any name
+        ClassName   = nil, -- exact ClassName to require; nil = any BasePart
+    },
+}
+
+--------------------------------------------------------------------------------
+-- Shared helpers
+--------------------------------------------------------------------------------
+-- LinoriaLib's default blue palette, shared by the loading screen, button and overlays.
+local Theme = {
+    Bg      = Color3.fromRGB(20, 20, 20),
+    Panel   = Color3.fromRGB(28, 28, 28),
+    Panel2  = Color3.fromRGB(36, 36, 36),
+    Box     = Color3.fromRGB(24, 24, 24),
+    Off     = Color3.fromRGB(50, 50, 50),
+    Accent  = Color3.fromRGB(0, 85, 255),
+    Text    = Color3.fromRGB(255, 255, 255),
+    Dim     = Color3.fromRGB(170, 170, 170),
+    Green   = Color3.fromRGB(80, 255, 120),
+    Yellow  = Color3.fromRGB(255, 215, 90),
+}
+
+local function New(class, props, children)
+    local obj = Instance.new(class)
+    local parent = props.Parent
+    for key, value in pairs(props) do
+        if key ~= "Parent" then
+            obj[key] = value
+        end
+    end
+    for _, child in ipairs(children or {}) do
+        child.Parent = obj
+    end
+    obj.Parent = parent
+    return obj
+end
+
+local function Corner(radius)
+    return New("UICorner", { CornerRadius = UDim.new(0, radius) })
+end
+
+local function Stroke(color, thickness, transparency)
+    return New("UIStroke", {
+        Color = color,
+        Thickness = thickness,
+        Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    })
+end
+
+local function Tween(obj, seconds, props)
+    TweenService:Create(obj, TweenInfo.new(seconds, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local function ResolveGuiParent()
+    local okHui, hui = pcall(function()
+        return gethui and gethui() or nil
+    end)
+    if okHui and hui then
+        return hui
+    end
+    local okCore, core = pcall(function()
+        local service = game:GetService("CoreGui")
+        local probe = Instance.new("Folder")
+        probe.Parent = service
+        probe:Destroy()
+        return service
+    end)
+    if okCore and core then
+        return core
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function IsPointer(input)
+    return input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+local function IsPointerMove(input)
+    return input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseMovement
+end
+
+--------------------------------------------------------------------------------
+-- UI library: LinoriaLib, pinned commit, patched in memory for touch input.
+-- Needs HttpGet and loadstring. Each patch must match an exact number of times.
+--------------------------------------------------------------------------------
+local LINORIA_URL = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/"
+    .. "1be38aa599bb1f6a7c28f47e6fc13ade52dd0acd/Library.lua"
+local CONFIG_FILE = "PrivateX.json"
+
+-- Runs inside the library. Touches are read from the InputObject, which updates
+-- while the finger moves; a second finger is ignored while the first is down.
+local TOUCH_SHIM = [==[
+local RealMouse = LocalPlayer:GetMouse();
+local Finger = nil;
+
+local function FingerDown()
+    return Finger ~= nil
+        and Finger.UserInputState ~= Enum.UserInputState.End
+        and Finger.UserInputState ~= Enum.UserInputState.Cancel;
+end;
+
+local Mouse = setmetatable({}, {
+    __index = function(_, Key)
+        if Finger and (Key == 'X' or Key == 'Y') then
+            return Finger.Position[Key];
+        end;
+        return RealMouse[Key];
+    end;
+});
+
+local function IsPress(Input)
+    if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Finger = nil;
+        return true;
+    end;
+    if Input.UserInputType == Enum.UserInputType.Touch then
+        if Finger ~= Input and FingerDown() then
+            return false;
+        end;
+        Finger = Input;
+        return true;
+    end;
+    return false;
+end;
+
+local function IsHeld()
+    if Finger then
+        return FingerDown();
+    end;
+    return InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1);
+end;
+]==]
+
+-- { exact text, replacement, expected count }
+local TOUCH_PATCHES = {
+    { "local Mouse = LocalPlayer:GetMouse();", TOUCH_SHIM, 1 },
+    { "InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)", "IsHeld()", 6 },
+    { "Input.UserInputType == Enum.UserInputType.MouseButton1", "IsPress(Input)", 18 },
+    { "Input.UserInputType ~= Enum.UserInputType.MouseButton1", "not IsPress(Input)", 2 },
+    -- no drawn mouse cursor on touch-only devices
+    { "-- TODO: add cursor fade?", "if InputService.TouchEnabled and not InputService.MouseEnabled then return end;", 1 },
+    -- sliders assume a 232px track; use the real width so narrow screens work
+    { "local X = math.ceil(Library:MapValue(Slider.Value",
+      "if SliderInner.AbsoluteSize.X > 0 then Slider.MaxSize = SliderInner.AbsoluteSize.X; end; local X = math.ceil(Library:MapValue(Slider.Value", 1 },
+    { "SliderInner.InputBegan:Connect(function(Input)",
+      "SliderInner:GetPropertyChangedSignal('AbsoluteSize'):Connect(function() Slider:Display(); end); SliderInner.InputBegan:Connect(function(Input)", 1 },
+}
+
+local function ReplacePlain(source, find, replacement)
+    local parts, position, count = {}, 1, 0
+    while true do
+        local first, last = string.find(source, find, position, true)
+        if not first then
+            break
+        end
+        table.insert(parts, string.sub(source, position, first - 1))
+        table.insert(parts, replacement)
+        position, count = last + 1, count + 1
+    end
+    table.insert(parts, string.sub(source, position))
+    return table.concat(parts), count
+end
+
+local function LoadLinoria()
+    local ok, result = pcall(function()
+        local source = game:HttpGet(LINORIA_URL)
+        -- applied last to first: the shim goes in last, so no later patch can rewrite it
+        for index = #TOUCH_PATCHES, 1, -1 do
+            local patch = TOUCH_PATCHES[index]
+            local patched, count = ReplacePlain(source, patch[1], patch[2])
+            assert(count == patch[3], "touch patch " .. index .. " matched " .. count .. " times")
+            source = patched
+        end
+        local chunk, compileError = loadstring(source)
+        assert(chunk, compileError)
+        return chunk()
+    end)
+    if ok and type(result) == "table" then
+        return result
+    end
+    return nil, tostring(result)
+end
+
+-- Linoria-style Open/Close button: Linoria only toggles by key, phones need
+-- something to tap. Draggable; returns setOpen(bool) and destroy().
+local function CreateLauncher(guiParent, onTap)
+    local gui = New("ScreenGui", {
+        Name = "PrivateXLauncher",
+        ResetOnSpawn = false,
+        DisplayOrder = 51,
+        Parent = guiParent,
+    })
+    -- black outer edge, inset outline and accent line, like a Linoria window
+    local button = New("TextButton", {
+        Parent = gui,
+        Position = UDim2.new(0, 12, 0.5, -15),
+        Size = UDim2.fromOffset(80, 30),
+        BackgroundColor3 = Color3.new(0, 0, 0),
+        BorderSizePixel = 0,
+        Text = "",
+        AutoButtonColor = false,
+    })
+    local inner = New("Frame", {
+        Parent = button,
+        Position = UDim2.fromOffset(1, 1),
+        Size = UDim2.new(1, -2, 1, -2),
+        BackgroundColor3 = Theme.Panel,
+        BorderColor3 = Theme.Off,
+        BorderMode = Enum.BorderMode.Inset,
+    })
+    New("Frame", {
+        Parent = inner,
+        Size = UDim2.new(1, 0, 0, 2),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+    })
+    local label = New("TextLabel", {
+        Parent = inner,
+        Position = UDim2.fromOffset(0, 2),
+        Size = UDim2.new(1, 0, 1, -2),
+        BackgroundTransparency = 1,
+        Text = "Close",
+        TextColor3 = Theme.Text,
+        TextStrokeTransparency = 0,
+        Font = Enum.Font.Code,
+        TextSize = 14,
+    })
+
+    local dragInput, startPointer, startPosition
+    local moved = false
+    local connections = {}
+
+    button.InputBegan:Connect(function(input)
+        if IsPointer(input) then
+            dragInput, moved = input, false
+            startPointer, startPosition = input.Position, button.Position
+        end
+    end)
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if not dragInput or not IsPointerMove(input) then
+            return
+        end
+        local delta = input.Position - startPointer
+        if delta.Magnitude > 6 then
+            moved = true
+        end
+        if moved then
+            button.Position = UDim2.new(
+                startPosition.X.Scale, startPosition.X.Offset + delta.X,
+                startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+            )
+        end
+    end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if dragInput == input then
+            dragInput = nil
+            if not moved then
+                onTap()
+            end
+        end
+    end))
+
+    local function setOpen(open)
+        label.Text = open and "Close" or "Open"
+    end
+    local function destroy()
+        for _, connection in ipairs(connections) do
+            connection:Disconnect()
+        end
+        gui:Destroy()
+    end
+    return setOpen, destroy
+end
+
+--------------------------------------------------------------------------------
+-- ESP
+--------------------------------------------------------------------------------
+-- Living character only. The root falls back for rigs without HumanoidRootPart.
+local function GetBody(player)
+    local character = player.Character
+    if not (character and character.Parent) then
+        return nil
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then
+        return nil
+    end
+    local root = character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("Torso")
+        or character:FindFirstChild("UpperTorso")
+        or character.PrimaryPart
+    if not (root and root:IsA("BasePart")) then
+        return nil
+    end
+    return character, humanoid, root
+end
+
+local Settings = {
+    ESP         = true,
+    Box         = true,
+    Health      = true,
+    Name        = true,
+    Bounty      = true,
+    Distance    = true,
+    MaxDistance = 1500,
+
+    BoxColor      = Theme.Accent,
+    NameColor     = Theme.Text,
+    DistanceColor = Theme.Dim,
+    HealthColor   = Theme.Green,
+}
+
+local function ReadBounty(player)
+    local source, name = Config.Bounty.Source, Config.Bounty.Name
+    if not source or not name then
+        return nil
+    end
+
+    local value
+    if source == "Attribute" then
+        value = player:GetAttribute(name)
+    elseif source == "CharacterAttribute" then
+        local character = player.Character
+        value = character and character:GetAttribute(name)
+    elseif source == "Leaderstats" then
+        local stats = player:FindFirstChild("leaderstats")
+        local object = stats and stats:FindFirstChild(name)
+        value = object and object.Value
+    elseif source == "PlayerValue" then
+        local object = player:FindFirstChild(name)
+        value = object and object.Value
+    end
+
+    if type(value) == "number" and value == value and math.abs(value) < math.huge then
+        return value
+    end
+    return nil
+end
+
+local function FormatMoney(amount)
+    local text = tostring(math.floor(amount + 0.5))
+    local negative = string.sub(text, 1, 1) == "-"
+    if negative then
+        text = string.sub(text, 2)
+    end
+    local formatted = string.reverse(string.gsub(string.reverse(text), "(%d%d%d)", "%1,"))
+    if string.sub(formatted, 1, 1) == "," then
+        formatted = string.sub(formatted, 2)
+    end
+    return (negative and "-$" or "$") .. formatted
+end
+
+-- Screen-space ESP: plain frames placed with WorldToViewportPoint every frame.
+-- Body extents in studs around the root; UNCALIBRATED for this game's rigs.
+local ESP_ABOVE_ROOT = 3
+local ESP_BELOW_ROOT = 3.2
+local ESP_WIDTH_RATIO = 0.55       -- box width / box height
+local ESP_GRACE_SECONDS = 0.35     -- ride out brief streaming gaps instead of flickering
+local ESP_BIND = "PrivateXEsp"
+
+local EspMath = {}
+
+-- Screen box from the projected head and feet points (pixels).
+function EspMath.Box(topX, topY, bottomX, bottomY)
+    local height = math.max(math.abs(bottomY - topY), 4)
+    local width = math.max(height * ESP_WIDTH_RATIO, 3)
+    local centerX = (topX + bottomX) / 2
+    return math.floor(centerX - width / 2 + 0.5), math.floor(math.min(topY, bottomY) + 0.5),
+        math.floor(width + 0.5), math.floor(height + 0.5)
+end
+
+local Esp = {
+    _entries = {},
+    _gui = nil,
+    _removing = nil,
+}
+
+-- Style: corner brackets, hairline bars, small type. UNCALIBRATED sizes.
+local ESP_OUTLINE = Color3.fromRGB(0, 0, 0)
+local ESP_TEXT_MIN, ESP_TEXT_MAX = 10, 13
+local ESP_HEALTH_SPEED = 12        -- higher = the health bar catches up faster
+local ESP_SMALL_BOX = 32           -- below this height the health number is hidden
+
+local function EspText(parent, anchor, font)
+    return New("TextLabel", {
+        Parent = parent,
+        AnchorPoint = anchor,
+        Size = UDim2.fromOffset(200, 14),
+        BackgroundTransparency = 1,
+        TextStrokeColor3 = ESP_OUTLINE,
+        TextStrokeTransparency = 0.45,
+        Font = font or Enum.Font.GothamMedium,
+        TextSize = ESP_TEXT_MAX,
+    })
+end
+
+local function EspFill(parent, color)
+    return New("Frame", {
+        Parent = parent,
+        BackgroundColor3 = color,
+        BorderColor3 = ESP_OUTLINE,
+        BorderSizePixel = 1,
+    })
+end
+
+local function CreateEntry()
+    local holder = New("Frame", { Parent = Esp._gui, BackgroundTransparency = 1, Visible = false })
+    local box = New("Frame", { Parent = holder, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
+
+    -- two bars per corner: { anchor/position x, y }
+    local corners = {}
+    for _, corner in ipairs({ { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } }) do
+        local point = Vector2.new(corner[1], corner[2])
+        for _, horizontal in ipairs({ true, false }) do
+            -- outlines sit on a lower layer so they never notch the other bar
+            local back = New("Frame", {
+                Parent = box,
+                AnchorPoint = point,
+                Position = UDim2.new(point.X, point.X * 2 - 1, point.Y, point.Y * 2 - 1),
+                BackgroundColor3 = ESP_OUTLINE,
+                BorderSizePixel = 0,
+            })
+            local bar = New("Frame", {
+                Parent = box,
+                AnchorPoint = point,
+                Position = UDim2.fromScale(point.X, point.Y),
+                BorderSizePixel = 0,
+                ZIndex = 2,
+            })
+            table.insert(corners, { Frame = bar, Back = back, Horizontal = horizontal })
+        end
+    end
+
+    local healthBack = EspFill(holder, Color3.fromRGB(20, 20, 20))
+    healthBack.AnchorPoint = Vector2.new(1, 0)
+    healthBack.Position = UDim2.fromOffset(-5, 0)
+    healthBack.Size = UDim2.new(0, 2, 1, 0)
+    local healthFill = New("Frame", {
+        Parent = healthBack,
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.fromScale(0, 1),
+        BorderSizePixel = 0,
+    })
+
+    local bountyBack = EspFill(holder, Color3.fromRGB(20, 20, 20))
+    bountyBack.Position = UDim2.new(0, 0, 1, 4)
+    bountyBack.Size = UDim2.new(1, 0, 0, 2)
+
+    local entry = {
+        Holder = holder,
+        Box = box,
+        Corners = corners,
+        HealthBack = healthBack,
+        HealthFill = healthFill,
+        HealthText = EspText(holder, Vector2.new(1, 0.5)),
+        NameLabel = EspText(holder, Vector2.new(0.5, 1), Enum.Font.GothamBold),
+        DistanceLabel = EspText(holder, Vector2.new(0.5, 0)),
+        BountyBack = bountyBack,
+        BountyFill = New("Frame", { Parent = bountyBack, BackgroundColor3 = Theme.Yellow, BorderSizePixel = 0 }),
+        BountyText = EspText(holder, Vector2.new(0.5, 0)),
+        Ratio = nil,
+        LastSeen = 0,
+    }
+    entry.HealthText.TextXAlignment = Enum.TextXAlignment.Right
+    entry.NameLabel.Position = UDim2.new(0.5, 0, 0, -3)
+    entry.BountyText.TextColor3 = Theme.Yellow
+    return entry
+end
+
+local function UpdateEntry(player, entry, camera, now, dt)
+    local character, humanoid, root = GetBody(player)
+    if not (Settings.ESP and character) then
+        local dead = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        if not Settings.ESP or (dead and dead.Health <= 0) or now - entry.LastSeen > ESP_GRACE_SECONDS then
+            entry.Holder.Visible = false
+            entry.Ratio = nil -- a respawn starts from its own health
+        end
+        return
+    end
+    entry.LastSeen = now
+
+    local position = root.Position
+    local _, _, localRoot = GetBody(LocalPlayer)
+    local distance = (position - (localRoot and localRoot.Position or camera.CFrame.Position)).Magnitude
+    local top = camera:WorldToViewportPoint(position + Vector3.new(0, ESP_ABOVE_ROOT, 0))
+    local bottom = camera:WorldToViewportPoint(position - Vector3.new(0, ESP_BELOW_ROOT, 0))
+    local center, onScreen = camera:WorldToViewportPoint(position)
+    -- Z <= 0 is behind the camera, where projected points are mirrored
+    if not onScreen or center.Z <= 0 or top.Z <= 0 or bottom.Z <= 0 or distance > Settings.MaxDistance then
+        entry.Holder.Visible = false
+        return
+    end
+
+    local x, y, width, height = EspMath.Box(top.X, top.Y, bottom.X, bottom.Y)
+    entry.Holder.Position = UDim2.fromOffset(x, y)
+    entry.Holder.Size = UDim2.fromOffset(width, height)
+    entry.Holder.ZIndex = math.max(1, 10000 - math.floor(distance)) -- nearer players on top
+    entry.Holder.Visible = true
+
+    local textSize = math.clamp(math.floor(height * 0.12), ESP_TEXT_MIN, ESP_TEXT_MAX)
+
+    entry.Box.Visible = Settings.Box
+    local lengthX = math.max(3, math.floor(width * 0.28))
+    local lengthY = math.max(3, math.floor(height * 0.2))
+    for _, corner in ipairs(entry.Corners) do
+        corner.Frame.BackgroundColor3 = Settings.BoxColor
+        local barWidth, barHeight = lengthX, 1
+        if not corner.Horizontal then
+            barWidth, barHeight = 1, lengthY
+        end
+        corner.Frame.Size = UDim2.fromOffset(barWidth, barHeight)
+        corner.Back.Size = UDim2.fromOffset(barWidth + 2, barHeight + 2)
+    end
+
+    local target = humanoid.MaxHealth > 0 and math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1) or 0
+    local ratio = entry.Ratio or target
+    ratio = ratio + (target - ratio) * (1 - math.exp(-ESP_HEALTH_SPEED * dt))
+    entry.Ratio = ratio
+    entry.HealthBack.Visible = Settings.Health
+    entry.HealthFill.Size = UDim2.fromScale(1, ratio)
+    entry.HealthFill.BackgroundColor3 = Settings.HealthColor
+    -- the number rides the top of the fill
+    entry.HealthText.Visible = Settings.Health and height >= ESP_SMALL_BOX
+    entry.HealthText.Position = UDim2.new(0, -10, 1 - ratio, 4)
+    entry.HealthText.TextColor3 = Settings.HealthColor
+    entry.HealthText.TextSize = ESP_TEXT_MIN
+    entry.HealthText.Text = tostring(math.floor(humanoid.Health + 0.5))
+
+    entry.NameLabel.Visible = Settings.Name
+    entry.NameLabel.TextColor3 = Settings.NameColor
+    entry.NameLabel.TextSize = textSize
+    entry.NameLabel.Text = player.DisplayName
+
+    local bounty = Settings.Bounty and ReadBounty(player) or nil
+    entry.BountyBack.Visible = bounty ~= nil
+    entry.BountyText.Visible = bounty ~= nil
+
+    -- rows under the box stack downward, so they cannot overlap each other
+    local row = bounty ~= nil and 8 or 3
+    entry.DistanceLabel.Visible = Settings.Distance
+    if Settings.Distance then
+        entry.DistanceLabel.Position = UDim2.new(0.5, 0, 1, row)
+        entry.DistanceLabel.TextColor3 = Settings.DistanceColor
+        entry.DistanceLabel.TextSize = math.max(ESP_TEXT_MIN, textSize - 1)
+        entry.DistanceLabel.Text = string.format("%d studs", math.floor(distance + 0.5))
+        row += textSize + 1
+    end
+    if bounty then
+        local barMax = Config.Bounty.BarMax
+        local filled = 1
+        if type(barMax) == "number" and barMax > 0 then
+            filled = math.clamp(bounty / barMax, 0, 1)
+        end
+        entry.BountyFill.Size = UDim2.fromScale(filled, 1)
+        entry.BountyText.Position = UDim2.new(0.5, 0, 1, row)
+        entry.BountyText.TextSize = textSize
+        entry.BountyText.Text = FormatMoney(bounty)
+    end
+end
+
+function Esp.RecordError(err)
+    local text = tostring(err)
+    if Esp.LastError ~= text then
+        Esp.LastError = text
+        warn("[Private X] ESP error: " .. text)
+    end
+end
+
+-- Readback of what the ESP actually holds right now, for checking in game.
+function Esp.Diagnose()
+    local total, visible, sample = 0, 0, nil
+    for _, entry in pairs(Esp._entries) do
+        total = total + 1
+        if entry.Holder.Visible then
+            visible = visible + 1
+            sample = sample or entry
+        end
+    end
+    local lines = {
+        string.format("players %d, entries %d, on screen %d", #Players:GetPlayers() - 1, total, visible),
+        "gui parent: " .. tostring(Esp._gui and Esp._gui.Parent),
+    }
+    if sample then
+        table.insert(lines, "box size=" .. tostring(sample.Holder.AbsoluteSize))
+    end
+    table.insert(lines, "last error: " .. (Esp.LastError or "none"))
+    return table.concat(lines, "\n")
+end
+
+local function EspStep(dt)
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+    local now = os.clock()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local ok, err = pcall(function()
+                local entry = Esp._entries[player]
+                if not entry or entry.Holder.Parent ~= Esp._gui then
+                    entry = CreateEntry()
+                    Esp._entries[player] = entry
+                end
+                UpdateEntry(player, entry, camera, now, dt)
+            end)
+            if not ok then
+                Esp.RecordError(err)
+            end
+        end
+    end
+end
+
+function Esp.Start(guiParent)
+    Esp._gui = New("ScreenGui", {
+        Name = "PrivateXEsp",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true, -- matches WorldToViewportPoint coordinates
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = -1,     -- under the menu
+        Parent = guiParent,
+    })
+    -- after the camera (and aimbot) have moved, so boxes do not trail a frame behind
+    RunService:BindToRenderStep(ESP_BIND, Enum.RenderPriority.Camera.Value + 2, EspStep)
+    Esp._removing = Players.PlayerRemoving:Connect(function(player)
+        local entry = Esp._entries[player]
+        if entry then
+            entry.Holder:Destroy()
+            Esp._entries[player] = nil
+        end
+    end)
+end
+
+function Esp.Stop()
+    pcall(function()
+        RunService:UnbindFromRenderStep(ESP_BIND)
+    end)
+    if Esp._removing then
+        Esp._removing:Disconnect()
+        Esp._removing = nil
+    end
+    table.clear(Esp._entries)
+    if Esp._gui then
+        Esp._gui:Destroy()
+        Esp._gui = nil
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Aim: pure math (checkable without the game)
+-- Units: screen distances in pixels, smoothing unitless (1 = snap), dt in seconds.
+--------------------------------------------------------------------------------
+local AimMath = {}
+
+-- Framerate independent smoothing, reference rate 60 Hz.
+function AimMath.SmoothAlpha(smoothing, dt)
+    if smoothing <= 1 then
+        return 1
+    end
+    local perFrame = 1 / smoothing
+    local frames = math.clamp(dt, 0, 0.1) * 60
+    return 1 - (1 - perFrame) ^ frames
+end
+
+function AimMath.IsSaneVector(v)
+    return v.X == v.X and v.Y == v.Y and v.Z == v.Z
+        and math.abs(v.X) < 1e6 and math.abs(v.Y) < 1e6 and math.abs(v.Z) < 1e6
+end
+
+-- Same length as the original ray, pointed at the target. nil if degenerate.
+function AimMath.Redirect(origin, direction, targetPosition)
+    local toTarget = targetPosition - origin
+    if toTarget.Magnitude < 1e-3 then
+        return nil
+    end
+    return toTarget.Unit * direction.Magnitude
+end
+
+--------------------------------------------------------------------------------
+-- Aimbot (camera aim) + shared target selection
+-- FOV is a pixel radius around the screen center. Smoothing, FOV and range
+-- defaults are UNCALIBRATED starting values, tune them in game.
+--------------------------------------------------------------------------------
+local AimSettings = {
+    Aimbot      = false,
+    HoldButton  = false,  -- true: aim only while the AIM button is held; false: always aim
+    ShowFov     = true,
+    FovRadius   = 150,
+    Smoothing   = 6,
+    AimDistance = 500,
+    WallCheck   = true,
+    TargetPart  = "Head",
+    TeamCheck   = true,       -- shared with Punch aura: skip players on your own Team
+    Priority    = "Screen",   -- "Screen" (closest to FOV center) | "Distance" (closest in studs) | "Health" (lowest HP)
+}
+
+-- Silent aim has its own settings. All tuning values are UNCALIBRATED.
+local SilentSettings = {
+    Enabled      = false,
+    ShowFov      = true,
+    FovRadius    = 120,   -- pixels around the crosshair
+    MaxDistance  = 500,   -- studs from your character
+    TeamCheck    = true,
+    WallCheck    = true,
+    TargetPart   = "Head",
+    HitChance    = 100,   -- percent
+    MinRayLength = 50,    -- Auto mode: shorter rays are not treated as shots
+}
+
+-- chance in percent, roll in [0, 1)
+function AimMath.HitRoll(chance, roll)
+    return roll * 100 < chance
+end
+
+local function IsEnemy(player, teamCheck)
+    if teamCheck == nil then
+        teamCheck = AimSettings.TeamCheck
+    end
+    if not teamCheck then
+        return true
+    end
+    local myTeam = LocalPlayer.Team
+    return myTeam == nil or LocalPlayer.Neutral or player.Neutral or player.Team ~= myTeam
+end
+
+local Aim = {
+    Held = false,
+    Target = nil,
+    SilentCache = nil, -- plain values only: { Position, Part, Time }
+    Overlay = nil,
+    Circle = nil,
+    Button = nil,
+    _connections = {},
+}
+
+local SILENT_MAX_AGE = 0.15 -- seconds a cached target stays usable by the hooks
+local Workspace = game:GetService("Workspace")
+local WallParams = RaycastParams.new()
+WallParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function IsVisible(camera, targetCharacter, position)
+    local localCharacter = LocalPlayer.Character
+    WallParams.FilterDescendantsInstances = localCharacter and { localCharacter } or {}
+    local origin = camera.CFrame.Position
+    local result = Workspace:Raycast(origin, position - origin, WallParams)
+    return result == nil or result.Instance:IsDescendantOf(targetCharacter)
+end
+
+local function FindTarget(camera, settings)
+    local viewport = camera.ViewportSize
+    local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+    local cameraPosition = camera.CFrame.Position
+    -- range is measured from the local character when it exists, since the camera
+    -- can sit well behind or beside the player in third person
+    local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local rangeOrigin = (localRoot and localRoot.Position) or cameraPosition
+    local candidates = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and IsEnemy(player, settings.TeamCheck) then
+            local character, humanoid, root = GetBody(player)
+            local part = character and (character:FindFirstChild(settings.TargetPart) or root)
+            -- a ForceField means spawn protection: not a valid target
+            if part and part:IsA("BasePart") and not character:FindFirstChildOfClass("ForceField") then
+                local position = part.Position
+                if AimMath.IsSaneVector(position)
+                    and (position - rangeOrigin).Magnitude <= settings.AimDistance then
+                    local screen, onScreen = camera:WorldToViewportPoint(position)
+                    if onScreen and screen.Z > 0 then
+                        local screenDistance = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+                        if screenDistance <= settings.FovRadius then
+                            table.insert(candidates, {
+                                Character = character,
+                                Part = part,
+                                Position = position,
+                                Humanoid = humanoid,
+                                ScreenDistance = screenDistance,
+                                WorldDistance = (position - rangeOrigin).Magnitude,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if settings.Priority == "Distance" then
+        table.sort(candidates, function(a, b) return a.WorldDistance < b.WorldDistance end)
+    elseif settings.Priority == "Health" then
+        table.sort(candidates, function(a, b) return a.Humanoid.Health < b.Humanoid.Health end)
+    else
+        table.sort(candidates, function(a, b) return a.ScreenDistance < b.ScreenDistance end)
+    end
+
+    for _, candidate in ipairs(candidates) do
+        if not settings.WallCheck or IsVisible(camera, candidate.Character, candidate.Position) then
+            return candidate
+        end
+    end
+    return nil
+end
+
+-- Last-written cache so the render step only touches a GUI property when the
+-- value actually changed, instead of rewriting it 60+ times a second.
+local AimLast = {}
+local function SetAimProp(key, object, property, value)
+    if AimLast[key] ~= value then
+        AimLast[key] = value
+        object[property] = value
+    end
+end
+
+-- Silent aim core --------------------------------------------------------
+local Silent = {
+    Current = nil,   -- Player being tracked
+    Pending = nil,   -- { Key, Since }: challenger waiting out the switch delay
+    LastScan = 0,
+    TargetName = nil,
+    Redirected = 0,
+    Ignored = 0,     -- rays seen while targeting that Auto did not treat as shots
+}
+local SILENT_SCAN_INTERVAL = 1 / 30
+local SILENT_SWITCH_MARGIN = 20          -- px a challenger must be closer to the crosshair
+local SILENT_SWITCH_DELAY = 0.12         -- s it must stay closer
+local SILENT_ROLL_WINDOW = 0.05          -- s: reads belonging to one shot share a roll
+local SILENT_MIN_DOT = math.cos(math.rad(15))
+local SILENT_SEE_THROUGH_LIMIT = 6       -- passable parts skipped per visibility check
+
+-- candidates: array of { Key, ScreenDistance }, already valid and visible.
+-- Returns the key to track and the pending challenger.
+function Silent.Choose(candidates, current, pending, now)
+    local best, held = nil, nil
+    for _, candidate in ipairs(candidates) do
+        if not best or candidate.ScreenDistance < best.ScreenDistance then
+            best = candidate
+        end
+        if candidate.Key == current then
+            held = candidate
+        end
+    end
+    if not best then
+        return nil, nil
+    end
+    if not held then
+        return best.Key, nil
+    end
+    if held.ScreenDistance - best.ScreenDistance < SILENT_SWITCH_MARGIN then
+        return current, nil
+    end
+    if not pending or pending.Key ~= best.Key then
+        pending = { Key = best.Key, Since = now }
+    end
+    if now - pending.Since >= SILENT_SWITCH_DELAY then
+        return best.Key, nil
+    end
+    return current, pending
+end
+
+-- Compares against the point under the crosshair at the ray's length, so a
+-- muzzle that sits beside the camera still counts.
+function Silent.LooksLikeShot(origin, direction, cameraPosition, aimDirection, minLength)
+    local length = direction.Magnitude
+    if length < minLength or length < 1e-3 then
+        return false
+    end
+    local expected = cameraPosition + aimDirection * length - origin
+    if expected.Magnitude < 1e-3 then
+        return false
+    end
+    return (direction / length):Dot(expected.Unit) >= SILENT_MIN_DOT
+end
+
+-- Ray toward the target, lengthened if needed so it can reach.
+function Silent.Redirect(origin, direction, targetPosition)
+    local toTarget = targetPosition - origin
+    local distance = toTarget.Magnitude
+    if distance < 1e-3 then
+        return nil
+    end
+    return toTarget / distance * math.max(direction.Magnitude, distance + 2)
+end
+
+-- Invisible and non-collidable parts do not block; anything solid does.
+function Silent.CanSee(origin, position, character)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    -- first-person viewmodels live under the camera and must not block the check
+    local ignored = { workspace.CurrentCamera }
+    if LocalPlayer.Character then
+        table.insert(ignored, LocalPlayer.Character)
+    end
+    for _ = 1, SILENT_SEE_THROUGH_LIMIT do
+        params.FilterDescendantsInstances = ignored
+        local result = Workspace:Raycast(origin, position - origin, params)
+        if not result or result.Instance:IsDescendantOf(character) then
+            return true
+        end
+        local hit = result.Instance
+        if not hit:IsA("BasePart") or (hit.Transparency < 0.9 and hit.CanCollide) then
+            return false
+        end
+        table.insert(ignored, hit)
+    end
+    return false
+end
+
+-- Screen point the player is aiming at, in viewport coordinates.
+function Silent.Crosshair(camera)
+    local touchOnly = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+    if touchOnly or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+        return camera.ViewportSize / 2
+    end
+    return UserInputService:GetMouseLocation()
+end
+
+function Silent.Reset()
+    Silent.Current, Silent.Pending, Silent.TargetName = nil, nil, nil
+    Aim.SilentCache = nil
+end
+
+function Silent.Scan(camera, crosshair, now)
+    local localCharacter, _, localRoot = GetBody(LocalPlayer)
+    if not localCharacter then
+        Silent.Reset()
+        return
+    end
+    local cameraPosition = camera.CFrame.Position
+
+    local inFov = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and IsEnemy(player, SilentSettings.TeamCheck) then
+            local character, humanoid, root = GetBody(player)
+            if character and not character:FindFirstChildOfClass("ForceField") then
+                local part = character:FindFirstChild(SilentSettings.TargetPart) or root
+                if part:IsA("BasePart") and AimMath.IsSaneVector(part.Position)
+                    and (part.Position - localRoot.Position).Magnitude <= SilentSettings.MaxDistance then
+                    local screen = camera:WorldToViewportPoint(part.Position)
+                    local offset = (Vector2.new(screen.X, screen.Y) - crosshair).Magnitude
+                    if screen.Z > 0 and offset <= SilentSettings.FovRadius then
+                        table.insert(inFov, { Key = player, ScreenDistance = offset,
+                            Character = character, Humanoid = humanoid, Part = part })
+                    end
+                end
+            end
+        end
+    end
+    table.sort(inFov, function(a, b) return a.ScreenDistance < b.ScreenDistance end)
+
+    -- raycast only the nearest visible one and the currently tracked one
+    local function visible(candidate)
+        return not SilentSettings.WallCheck
+            or Silent.CanSee(cameraPosition, candidate.Part.Position, candidate.Character)
+    end
+    local usable = {}
+    for _, candidate in ipairs(inFov) do
+        if (#usable == 0 or candidate.Key == Silent.Current) and visible(candidate) then
+            table.insert(usable, candidate)
+        end
+    end
+
+    Silent.Current, Silent.Pending = Silent.Choose(usable, Silent.Current, Silent.Pending, now)
+    for _, candidate in ipairs(usable) do
+        if candidate.Key == Silent.Current then
+            Silent.TargetName = candidate.Key.DisplayName
+            Aim.SilentCache = {
+                Character = candidate.Character,
+                Humanoid = candidate.Humanoid,
+                Part = candidate.Part,
+                CameraPosition = cameraPosition,
+                AimDirection = camera:ViewportPointToRay(crosshair.X, crosshair.Y).Direction.Unit,
+                Time = now,
+            }
+            return
+        end
+    end
+    Silent.TargetName, Aim.SilentCache = nil, nil
+end
+
+local function SilentStep()
+    local camera = workspace.CurrentCamera
+    local radius = SilentSettings.FovRadius
+    local crosshair = camera and Silent.Crosshair(camera)
+    SetAimProp("SilentCircleVisible", Aim.SilentCircle, "Visible",
+        camera ~= nil and SilentSettings.Enabled and SilentSettings.ShowFov)
+    SetAimProp("SilentCircleSize", Aim.SilentCircle, "Size", UDim2.fromOffset(radius * 2, radius * 2))
+
+    if not (camera and SilentSettings.Enabled) then
+        Silent.Reset()
+        return
+    end
+    SetAimProp("SilentCirclePos", Aim.SilentCircle, "Position", UDim2.fromOffset(crosshair.X, crosshair.Y))
+
+    local now = os.clock()
+    if now - Silent.LastScan >= SILENT_SCAN_INTERVAL then
+        Silent.LastScan = now
+        Silent.Scan(camera, crosshair, now)
+    end
+end
+
+local function AimStep(dt)
+    SilentStep()
+    local camera = workspace.CurrentCamera
+    local wantsTarget = AimSettings.Aimbot
+
+    local buttonVisible = AimSettings.Aimbot and AimSettings.HoldButton
+    SetAimProp("ButtonVisible", Aim.Button, "Visible", buttonVisible)
+    if not buttonVisible then
+        Aim.Held = false
+    end
+    SetAimProp("ButtonColor", Aim.Button, "BackgroundColor3", Aim.Held and Theme.Accent or Theme.Panel)
+
+    SetAimProp("CircleVisible", Aim.Circle, "Visible", wantsTarget and AimSettings.ShowFov)
+    SetAimProp("CircleSize", Aim.Circle, "Size", UDim2.fromOffset(AimSettings.FovRadius * 2, AimSettings.FovRadius * 2))
+
+    if not camera or not wantsTarget then
+        Aim.Target = nil
+        return
+    end
+
+    local target = FindTarget(camera, AimSettings)
+    Aim.Target = target
+
+    local active = AimSettings.Aimbot and (not AimSettings.HoldButton or Aim.Held)
+    if active and target then
+        local cameraCFrame = camera.CFrame
+        if (target.Position - cameraCFrame.Position).Magnitude > 0.5 then
+            local desired = CFrame.lookAt(cameraCFrame.Position, target.Position)
+            camera.CFrame = cameraCFrame:Lerp(desired, AimMath.SmoothAlpha(AimSettings.Smoothing, dt))
+        end
+    end
+end
+
+function Aim.Start(guiParent)
+    Aim.Overlay = New("ScreenGui", {
+        Name = "PrivateXOverlay",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true, -- keeps the FOV circle in WorldToViewportPoint space
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 49,
+        Parent = guiParent,
+    })
+
+    Aim.Circle = New("Frame", {
+        Parent = Aim.Overlay,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(AimSettings.FovRadius * 2, AimSettings.FovRadius * 2),
+        BackgroundTransparency = 1,
+        Visible = false,
+    }, {
+        New("UICorner", { CornerRadius = UDim.new(0.5, 0) }),
+        Stroke(Theme.Accent, 1.5, 0.3),
+    })
+
+    Aim.SilentCircle = New("Frame", {
+        Parent = Aim.Overlay,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(SilentSettings.FovRadius * 2, SilentSettings.FovRadius * 2),
+        BackgroundTransparency = 1,
+        Visible = false,
+    }, {
+        New("UICorner", { CornerRadius = UDim.new(0.5, 0) }),
+        Stroke(Theme.Yellow, 1.5, 0.3),
+    })
+
+    Aim.Button = New("TextButton", {
+        Parent = Aim.Overlay,
+        AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -110, 1, -90),
+        Size = UDim2.fromOffset(72, 72),
+        BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
+        Text = "AIM",
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 16,
+        AutoButtonColor = false,
+        Visible = false,
+    }, { New("UICorner", { CornerRadius = UDim.new(0.5, 0) }), Stroke(Theme.Accent, 2, 0.1) })
+
+    local heldInput = nil
+    Aim.Button.InputBegan:Connect(function(input)
+        if not IsPointer(input) then
+            return
+        end
+        Aim.Held = true
+        heldInput = input
+        local endConn
+        endConn = input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                endConn:Disconnect()
+                if heldInput == input then
+                    Aim.Held = false
+                    heldInput = nil
+                end
+            end
+        end)
+    end)
+
+    -- Changed can be missed if the touch slides off the button before ending.
+    -- Compares against the exact input that started the hold, so a second
+    -- finger (e.g. swiping the camera) ending can't wrongly release Held.
+    table.insert(Aim._connections, UserInputService.InputEnded:Connect(function(input)
+        if heldInput == input then
+            Aim.Held = false
+            heldInput = nil
+        end
+    end))
+    table.insert(Aim._connections, UserInputService.WindowFocusReleased:Connect(function()
+        Aim.Held = false
+        heldInput = nil
+    end))
+
+    RunService:BindToRenderStep("PrivateXAim", Enum.RenderPriority.Camera.Value + 1, AimStep)
+end
+
+function Aim.Stop()
+    pcall(function()
+        RunService:UnbindFromRenderStep("PrivateXAim")
+    end)
+    for _, connection in ipairs(Aim._connections) do
+        connection:Disconnect()
+    end
+    table.clear(Aim._connections)
+    Aim.Held = false
+    Aim.Target = nil
+    Aim.SilentCache = nil
+    if Aim.Overlay then
+        Aim.Overlay:Destroy()
+        Aim.Overlay = nil
+        Silent.Reset()
+        table.clear(AimLast) -- the cache refers to the destroyed objects
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Combat: punch aura, gun color, bullet track
+-- Punch aura automates facing + swinging a melee Tool; it does not move or
+-- teleport the character and cannot bypass a server-side range check, so it
+-- only lands hits the same way standing there and swinging normally would.
+--------------------------------------------------------------------------------
+local CombatSettings = {
+    PunchAura      = false,
+    PunchRange     = 8,     -- studs, uncalibrated
+    PunchInterval  = 0.4,   -- seconds between swings, uncalibrated
+    PunchFace      = true,
+    PunchWallCheck = false,
+    PunchTeamCheck = true,
+    PunchMethod    = "Activate", -- "Activate" | "Click" (executor mouse1click)
+
+    BulletTrack     = false,
+    BulletTeamCheck = true,
+    BulletWallCheck = true,
+    BulletVelocity  = 60,   -- studs/s a part must exceed to count as a bullet, uncalibrated
+    BulletSpawn     = 25,   -- studs: only parts appearing this close to you are yours
+    BulletTurnRate  = 180,  -- degrees per second
+    BulletCone      = 30,   -- degrees: a target must be this close to the bullet's path
+    BulletDistance  = 500,  -- studs
+    BulletTrailLife = 0.6,
+    BulletColor     = Theme.Yellow,
+
+    GunColorEnabled  = false,
+    GunColor         = Theme.Accent,
+    GunHideTextures  = true,  -- textured meshes ignore Color unless the texture is removed
+    GunViewmodel     = false, -- also color everything parented to the camera (arms too)
+}
+local GUN_REFRESH_INTERVAL = 0.2
+local BULLET_DECIDE_SECONDS = 0.25 -- velocity is often applied a few frames after spawn
+local BULLET_MAX_LIFE = 3
+local BULLET_MAX_TRACKED = 40
+
+-- Turns velocity toward toTarget by at most maxRadians, keeping its speed.
+function AimMath.SteerVelocity(velocity, toTarget, maxRadians)
+    local speed = velocity.Magnitude
+    if speed < 1e-3 or toTarget.Magnitude < 1e-3 then
+        return velocity
+    end
+    local forward, desired = velocity / speed, toTarget.Unit
+    local angle = math.acos(math.clamp(forward:Dot(desired), -1, 1))
+    if angle <= maxRadians then
+        return desired * speed
+    end
+    local axis = forward:Cross(desired)
+    if axis.Magnitude < 1e-6 then
+        return velocity -- target is directly behind: leave the bullet alone
+    end
+    local side = axis.Unit:Cross(forward)
+    return (forward * math.cos(maxRadians) + side * math.sin(maxRadians)) * speed
+end
+
+local Combat = {
+    _connection = nil,
+    _bulletConn = nil,
+    _accumulator = 0,
+    _gunAccumulator = 0,
+    _bullets = {},        -- [BasePart] = { Born, Active, Player, Part, Trail... }
+    _gunOriginals = {},   -- [Instance] = { property = original value }
+    PunchStatus = "Off.",
+    BulletStatus = "Off.",
+}
+
+-- ---- punch aura ----
+local function FindPunchTarget(localRoot)
+    local best, bestDistance = nil, CombatSettings.PunchRange
+    local camera = workspace.CurrentCamera
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and IsEnemy(player, CombatSettings.PunchTeamCheck) then
+            local character, _, root = GetBody(player)
+            if character and not character:FindFirstChildOfClass("ForceField") then
+                local distance = (root.Position - localRoot.Position).Magnitude
+                if distance <= bestDistance
+                    and (not CombatSettings.PunchWallCheck or not camera or IsVisible(camera, character, root.Position)) then
+                    best, bestDistance = { Player = player, Root = root }, distance
+                end
+            end
+        end
+    end
+    return best, bestDistance
+end
+
+local function PunchStep(dt)
+    if not CombatSettings.PunchAura then
+        Combat.PunchStatus = "Off."
+        return
+    end
+    Combat._accumulator += dt
+    if Combat._accumulator < CombatSettings.PunchInterval then
+        return
+    end
+    Combat._accumulator = 0
+
+    local character, _, localRoot = GetBody(LocalPlayer)
+    if not character then
+        Combat.PunchStatus = "Waiting for your character."
+        return
+    end
+    local tool = character:FindFirstChildOfClass("Tool")
+    if not tool then
+        Combat.PunchStatus = "No tool equipped. Equip your fists or a melee."
+        return
+    end
+    local target, distance = FindPunchTarget(localRoot)
+    if not target then
+        Combat.PunchStatus = "No valid player in range."
+        return
+    end
+
+    if CombatSettings.PunchFace then
+        local position = localRoot.Position
+        local lookAt = Vector3.new(target.Root.Position.X, position.Y, target.Root.Position.Z)
+        if (lookAt - position).Magnitude > 0.1 then
+            localRoot.CFrame = CFrame.lookAt(position, lookAt)
+        end
+    end
+
+    if CombatSettings.PunchMethod == "Click" then
+        if type(mouse1click) ~= "function" then
+            Combat.PunchStatus = "Click needs mouse1click, which this executor lacks."
+            return
+        end
+        mouse1click()
+    else
+        tool:Activate()
+    end
+    Combat.PunchStatus = string.format("Swinging %s at %s (%.1f studs).", tool.Name, target.Player.DisplayName, distance)
+end
+
+-- ---- gun color ----
+local function GunSet(object, property, value)
+    local saved = Combat._gunOriginals[object]
+    if not saved then
+        saved = {}
+        Combat._gunOriginals[object] = saved
+    end
+    if saved[property] == nil then
+        saved[property] = object[property]
+    end
+    if object[property] ~= value then
+        object[property] = value
+    end
+end
+
+local function PaintObject(object)
+    local color, hide = CombatSettings.GunColor, CombatSettings.GunHideTextures
+    if object:IsA("BasePart") then
+        if object.Transparency >= 1 then
+            return
+        end
+        GunSet(object, "Color", color)
+        if hide and object:IsA("MeshPart") then
+            GunSet(object, "TextureID", "")
+        elseif hide and object:IsA("UnionOperation") then
+            GunSet(object, "UsePartColor", true)
+        end
+    elseif hide and object:IsA("SpecialMesh") then
+        GunSet(object, "TextureId", "")
+    elseif hide and object:IsA("SurfaceAppearance") then
+        GunSet(object, "Parent", nil)
+    elseif hide and object:IsA("Decal") then -- also covers Texture
+        GunSet(object, "Transparency", 1)
+    end
+end
+
+function Combat.ResetGunColor()
+    for object, saved in pairs(Combat._gunOriginals) do
+        for property, value in pairs(saved) do
+            pcall(function()
+                object[property] = value
+            end)
+        end
+    end
+    table.clear(Combat._gunOriginals)
+end
+
+-- Repainted on a timer, so re-equips, respawns and the game recoloring it are covered.
+function Combat.PaintGun()
+    if not CombatSettings.GunColorEnabled then
+        return false, "Off."
+    end
+    local roots = {}
+    local character = LocalPlayer.Character
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    if tool then
+        table.insert(roots, tool)
+    end
+    if CombatSettings.GunViewmodel and workspace.CurrentCamera then
+        table.insert(roots, workspace.CurrentCamera)
+    end
+    if #roots == 0 then
+        return false, "No tool is equipped right now."
+    end
+    for _, root in ipairs(roots) do
+        for _, descendant in ipairs(root:GetDescendants()) do
+            local ok, err = pcall(PaintObject, descendant)
+            if not ok then
+                return false, "Paint failed: " .. tostring(err)
+            end
+        end
+    end
+    return true, "Painting " .. (tool and tool.Name or "viewmodel") .. "."
+end
+
+-- Restore first, so turning an option off really undoes it.
+function Combat.RefreshGun()
+    Combat.ResetGunColor()
+    return Combat.PaintGun()
+end
+
+-- ---- bullet tracking ----
+local function IsBulletCandidate(instance)
+    if not instance:IsA("BasePart") or instance.Anchored then
+        return false
+    end
+    if Config.BulletTrack.ClassName and instance.ClassName ~= Config.BulletTrack.ClassName then
+        return false
+    end
+    if Config.BulletTrack.NamePattern and not string.match(instance.Name, Config.BulletTrack.NamePattern) then
+        return false
+    end
+    -- limbs, accessories and held tools are fast unanchored parts too
+    if instance:FindFirstAncestorOfClass("Tool") or instance:FindFirstAncestorOfClass("Accessory") then
+        return false
+    end
+    local model = instance:FindFirstAncestorOfClass("Model")
+    while model do
+        if model:FindFirstChildOfClass("Humanoid") then
+            return false
+        end
+        model = model:FindFirstAncestorOfClass("Model")
+    end
+    return true
+end
+
+-- Current aim point of a player, or nil once they stop being a valid target.
+local function BulletAimPoint(player)
+    if not player.Parent or not IsEnemy(player, CombatSettings.BulletTeamCheck) then
+        return nil
+    end
+    local character, _, root = GetBody(player)
+    if not character or character:FindFirstChildOfClass("ForceField") then
+        return nil
+    end
+    return character:FindFirstChild(AimSettings.TargetPart) or root, character
+end
+
+local function AcquireBulletTarget(position, velocity)
+    local best, bestAngle = nil, math.rad(CombatSettings.BulletCone)
+    local camera = workspace.CurrentCamera
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local part, character = BulletAimPoint(player)
+            if part then
+                local offset = part.Position - position
+                local distance = offset.Magnitude
+                if distance > 1e-3 and distance <= CombatSettings.BulletDistance then
+                    local angle = math.acos(math.clamp(velocity.Unit:Dot(offset / distance), -1, 1))
+                    if angle <= bestAngle
+                        and (not CombatSettings.BulletWallCheck or not camera or IsVisible(camera, character, part.Position)) then
+                        best, bestAngle = player, angle
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function AddTrail(part)
+    local long = math.max(part.Size.X, part.Size.Y, part.Size.Z) / 2
+    local a0 = New("Attachment", { Parent = part, Position = Vector3.new(0, 0, long) })
+    local a1 = New("Attachment", { Parent = part, Position = Vector3.new(0, 0, -long) })
+    local trail = New("Trail", {
+        Parent = part,
+        Attachment0 = a0,
+        Attachment1 = a1,
+        Lifetime = CombatSettings.BulletTrailLife,
+        Color = ColorSequence.new(CombatSettings.BulletColor),
+        Transparency = NumberSequence.new(0, 0.6),
+    })
+    task.delay(CombatSettings.BulletTrailLife + 1, function()
+        trail:Destroy()
+        a0:Destroy()
+        a1:Destroy()
+    end)
+end
+
+local function BulletStep(dt)
+    local count, now = 0, os.clock()
+    local maxTurn = math.rad(CombatSettings.BulletTurnRate) * math.min(dt, 0.1)
+    for part, bullet in pairs(Combat._bullets) do
+        local age = now - bullet.Born
+        local velocity = part.Parent and part.AssemblyLinearVelocity
+        if not velocity or part.Anchored or age > BULLET_MAX_LIFE or not AimMath.IsSaneVector(velocity) then
+            Combat._bullets[part] = nil
+        elseif not bullet.Active then
+            if velocity.Magnitude >= CombatSettings.BulletVelocity then
+                bullet.Active = true
+                pcall(AddTrail, part)
+                Combat.BulletStatus = "Bullet seen: " .. part.Name .. " (no target in cone)."
+            elseif age > BULLET_DECIDE_SECONDS then
+                Combat._bullets[part] = nil
+            end
+        else
+            count = count + 1
+            local aim = bullet.Target and BulletAimPoint(bullet.Target)
+            if not aim then
+                bullet.Target = AcquireBulletTarget(part.Position, velocity)
+                aim = bullet.Target and BulletAimPoint(bullet.Target)
+            end
+            if aim then
+                local toTarget = aim.Position - part.Position
+                if toTarget.Magnitude < 2 then
+                    Combat._bullets[part] = nil -- arrived: stop, or it would orbit
+                else
+                    local steered = AimMath.SteerVelocity(velocity, toTarget, maxTurn)
+                    part.AssemblyLinearVelocity = steered
+                    part.CFrame = CFrame.lookAt(part.Position, part.Position + steered)
+                    Combat.BulletStatus = "Steering " .. part.Name .. " at " .. bullet.Target.DisplayName .. "."
+                end
+            end
+        end
+    end
+end
+
+function Combat.StartBulletWatch()
+    if Combat._bulletConn then
+        return
+    end
+    Combat.BulletStatus = "Waiting for a bullet. Fire once."
+    Combat._bulletConn = Workspace.DescendantAdded:Connect(function(instance)
+        if not instance:IsA("BasePart") then
+            return
+        end
+        task.defer(function()
+            if not (CombatSettings.BulletTrack and instance.Parent and IsBulletCandidate(instance)) then
+                return
+            end
+            local _, _, localRoot = GetBody(LocalPlayer)
+            if not localRoot or (instance.Position - localRoot.Position).Magnitude > CombatSettings.BulletSpawn then
+                return
+            end
+            local tracked = 0
+            for _ in pairs(Combat._bullets) do
+                tracked = tracked + 1
+            end
+            if tracked < BULLET_MAX_TRACKED then
+                Combat._bullets[instance] = { Born = os.clock(), Active = false }
+            end
+        end)
+    end)
+end
+
+function Combat.StopBulletWatch()
+    if Combat._bulletConn then
+        Combat._bulletConn:Disconnect()
+        Combat._bulletConn = nil
+    end
+    table.clear(Combat._bullets)
+    Combat.BulletStatus = "Off."
+end
+
+function Combat.Start()
+    Combat._connection = RunService.Heartbeat:Connect(function(dt)
+        local ok, err = pcall(PunchStep, dt)
+        if not ok then
+            Combat.PunchStatus = "Error: " .. tostring(err)
+        end
+        ok, err = pcall(BulletStep, dt)
+        if not ok then
+            Combat.BulletStatus = "Error: " .. tostring(err)
+        end
+        Combat._gunAccumulator += dt
+        if Combat._gunAccumulator >= GUN_REFRESH_INTERVAL then
+            Combat._gunAccumulator = 0
+            if CombatSettings.GunColorEnabled then
+                pcall(Combat.PaintGun)
+            end
+        end
+    end)
+end
+
+function Combat.Stop()
+    if Combat._connection then
+        Combat._connection:Disconnect()
+        Combat._connection = nil
+    end
+    CombatSettings.PunchAura = false
+    CombatSettings.GunColorEnabled = false
+    Combat.ResetGunColor()
+end
+
+-- Logs ClassName:Name of fast parts for a few seconds, to find the real bullet
+-- instance so Config.BulletTrack can be narrowed instead of running on velocity alone.
+local BulletProbe = { Counts = {}, Active = false, _conn = nil }
+
+function BulletProbe.Start(seconds)
+    BulletProbe.Counts = {}
+    BulletProbe.Active = true
+    if BulletProbe._conn then
+        BulletProbe._conn:Disconnect()
+    end
+    BulletProbe._conn = Workspace.DescendantAdded:Connect(function(instance)
+        if not instance:IsA("BasePart") or instance.Anchored then
+            return
+        end
+        task.defer(function()
+            if not instance.Parent then
+                return
+            end
+            local velocity = instance.AssemblyLinearVelocity
+            if AimMath.IsSaneVector(velocity) and velocity.Magnitude >= 20 then
+                local key = instance.ClassName .. ":" .. instance.Name
+                BulletProbe.Counts[key] = (BulletProbe.Counts[key] or 0) + 1
+            end
+        end)
+    end)
+    task.delay(seconds, function()
+        BulletProbe.Active = false
+        if BulletProbe._conn then
+            BulletProbe._conn:Disconnect()
+            BulletProbe._conn = nil
+        end
+    end)
+end
+
+function BulletProbe.Summary()
+    local entries = {}
+    for key, count in pairs(BulletProbe.Counts) do
+        table.insert(entries, { key = key, count = count })
+    end
+    table.sort(entries, function(a, b) return a.count > b.count end)
+    local lines = {}
+    for i = 1, math.min(#entries, 8) do
+        lines[i] = entries[i].count .. "x  " .. entries[i].key
+    end
+    return #lines > 0 and table.concat(lines, "\n") or "Nothing fast enough logged yet."
+end
+
+--------------------------------------------------------------------------------
+-- Hooks: silent aim
+-- Hooks are installed once per executor session (stored in getgenv) and become
+-- pass-through when disabled or unloaded; they cannot be cleanly removed.
+-- Handlers touch only plain values, never Instance properties of the target.
+--------------------------------------------------------------------------------
+local Shared
+if getgenv then
+    local env = getgenv()
+    env.FemboyHubShared = env.FemboyHubShared or {}
+    Shared = env.FemboyHubShared
+else
+    Shared = {}
+end
+
+local Hooks = {
+    Supported = type(hookmetamethod) == "function"
+        and type(getnamecallmethod) == "function"
+        and type(checkcaller) == "function"
+        and type(newcclosure) == "function",
+}
+
+local RAY_METHODS = {
+    Raycast = true,
+    FindPartOnRay = true,
+    FindPartOnRayWithIgnoreList = true,
+    FindPartOnRayWithWhitelist = true,
+}
+
+local VALID_METHODS = {
+    Auto = true,
+    Raycast = true,
+    FindPartOnRay = true,
+    FindPartOnRayWithIgnoreList = true,
+    FindPartOnRayWithWhitelist = true,
+    MouseHit = true,
+}
+
+local Mouse = LocalPlayer:GetMouse()
+local hookBusy = false
+
+local function InstallNamecallHook()
+    if Shared.NamecallInstalled then
+        return true
+    end
+    if not Hooks.Supported then
+        return false
+    end
+    local installed = pcall(function()
+        local original
+        original = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local handler = Shared.OnNamecall
+            if handler and not hookBusy and not checkcaller() then
+                local method = getnamecallmethod()
+                hookBusy = true
+                local handled, replaced = pcall(handler, self, method, ...)
+                hookBusy = false
+                if setnamecallmethod then
+                    setnamecallmethod(method)
+                end
+                if handled and replaced then
+                    return original(self, table.unpack(replaced, 1, replaced.n))
+                end
+            end
+            return original(self, ...)
+        end))
+    end)
+    Shared.NamecallInstalled = installed
+    return installed
+end
+
+local function InstallIndexHook()
+    if Shared.IndexInstalled then
+        return true
+    end
+    if not Hooks.Supported then
+        return false
+    end
+    local installed = pcall(function()
+        local original
+        original = hookmetamethod(game, "__index", newcclosure(function(self, key)
+            local handler = Shared.OnIndex
+            if handler and not hookBusy and not checkcaller() then
+                hookBusy = true
+                local handled, result = pcall(handler, self, key)
+                hookBusy = false
+                if handled and result ~= nil then
+                    return result
+                end
+            end
+            return original(self, key)
+        end))
+    end)
+    Shared.IndexInstalled = installed
+    return installed
+end
+
+local function CallerName()
+    if type(getcallingscript) ~= "function" then
+        return nil
+    end
+    local ok, caller = pcall(getcallingscript)
+    if ok and caller then
+        return caller.Name
+    end
+    return nil
+end
+
+-- Re-validates the tracked target at shot time and reads its live position.
+local function FreshSilent()
+    local cache = Aim.SilentCache
+    if not cache or os.clock() - cache.Time > SILENT_MAX_AGE then
+        return nil
+    end
+    if cache.Humanoid.Health <= 0 or not cache.Part.Parent or not cache.Character.Parent then
+        return nil
+    end
+    local position = cache.Part.Position
+    if not AimMath.IsSaneVector(position) then
+        return nil
+    end
+    return cache, position
+end
+
+local rollTime, rollHit = 0, false
+local function RollShot()
+    local now = os.clock()
+    if now - rollTime > SILENT_ROLL_WINDOW then
+        rollTime, rollHit = now, AimMath.HitRoll(SilentSettings.HitChance, math.random())
+    end
+    return rollHit
+end
+
+-- Returns the new direction for a shot ray, or nil to leave the call alone.
+local function ShotDirection(cache, position, origin, direction)
+    if Config.SilentAim.Method == "Auto"
+        and not Silent.LooksLikeShot(origin, direction, cache.CameraPosition, cache.AimDirection,
+            SilentSettings.MinRayLength) then
+        Silent.Ignored += 1
+        return nil
+    end
+    local redirected = Silent.Redirect(origin, direction, position)
+    -- The muzzle can be behind cover the camera sees past. This casts from
+    -- inside a namecall hook, so it needs setnamecallmethod to be safe.
+    if not redirected or (SilentSettings.WallCheck and setnamecallmethod
+        and not Silent.CanSee(origin, position, cache.Character)) then
+        return nil
+    end
+    if not RollShot() then
+        return nil
+    end
+    Silent.Redirected += 1
+    return redirected
+end
+
+local function SilentNamecall(self, method, ...)
+    local selected = Config.SilentAim.Method
+    local wanted = method == selected or (selected == "Auto" and RAY_METHODS[method] == true)
+    if not wanted or self ~= Workspace then
+        return nil
+    end
+    local cache, position = FreshSilent()
+    if not cache then
+        return nil
+    end
+    local filter = Config.SilentAim.CallerName
+    if filter and CallerName() ~= filter then
+        return nil
+    end
+
+    if method == "Raycast" then
+        local origin, direction, params = ...
+        if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
+            return nil
+        end
+        local redirected = ShotDirection(cache, position, origin, direction)
+        return redirected and table.pack(origin, redirected, params) or nil
+    end
+
+    -- FindPartOnRay, FindPartOnRayWithIgnoreList, FindPartOnRayWithWhitelist
+    local ray = ...
+    if typeof(ray) ~= "Ray" then
+        return nil
+    end
+    local redirected = ShotDirection(cache, position, ray.Origin, ray.Direction)
+    if not redirected then
+        return nil
+    end
+    -- keeps every trailing argument, including explicit nils
+    local arguments = table.pack(...)
+    arguments[1] = Ray.new(ray.Origin, redirected)
+    return arguments
+end
+
+local function SilentIndex(self, key)
+    if self ~= Mouse or (key ~= "Hit" and key ~= "Target" and key ~= "UnitRay") then
+        return nil
+    end
+    local cache, position = FreshSilent()
+    if not cache or not RollShot() then
+        return nil
+    end
+    if key == "Target" then
+        return cache.Part
+    end
+    local from = cache.CameraPosition
+    if key == "Hit" then
+        return CFrame.lookAt(from, position).Rotation + position
+    end
+    return Ray.new(from, (position - from).Unit)
+end
+
+local function SilentStatus()
+    local method = Config.SilentAim.Method
+    if not Hooks.Supported then
+        return false, "Silent aim is gated: this executor lacks hookmetamethod, getnamecallmethod, checkcaller or newcclosure."
+    end
+    if not method then
+        return false, "Silent aim is gated: no shot method is selected."
+    end
+    if not VALID_METHODS[method] then
+        return false, "Silent aim is gated: Config.SilentAim.Method \"" .. tostring(method) .. "\" is not a supported method."
+    end
+    return true, "Silent aim method: " .. method
+        .. (Config.SilentAim.CallerName and (" / caller: " .. Config.SilentAim.CallerName) or " / every caller")
+end
+
+local function HandleNamecall(self, method, ...)
+    if SilentSettings.Enabled and Config.SilentAim.Method and Config.SilentAim.Method ~= "MouseHit" then
+        return SilentNamecall(self, method, ...)
+    end
+    return nil
+end
+
+local function HandleIndex(self, key)
+    local selected = Config.SilentAim.Method
+    if SilentSettings.Enabled and (selected == "MouseHit" or selected == "Auto") then
+        return SilentIndex(self, key)
+    end
+    return nil
+end
+
+-- The hooks pcall their handlers so the game never sees our errors; record them.
+local function Guard(handler, ...)
+    local ok, result = pcall(handler, ...)
+    if ok then
+        return result
+    end
+    Silent.LastError = tostring(result)
+    return nil
+end
+
+local function OnNamecall(self, method, ...)
+    return Guard(HandleNamecall, self, method, ...)
+end
+
+local function OnIndex(self, key)
+    return Guard(HandleIndex, self, key)
+end
+
+--------------------------------------------------------------------------------
+-- Loading screen
+-- Progress follows the real startup steps. A safety timer closes it even if
+-- startup errors partway, so it can never strand the screen.
+--------------------------------------------------------------------------------
+local Loading = {}
+Loading.__index = Loading
+
+local LOADING_SAFETY_SECONDS = 12
+local LOADING_STEP_SECONDS = 0.25
+local BANNER_FILE = "privatex_banner.png"
+
+local function ResolveBannerAsset(url)
+    if type(url) ~= "string" or url == "" then
+        return nil
+    end
+    if type(writefile) ~= "function" or type(getcustomasset) ~= "function" then
+        return nil
+    end
+    local ok, asset = pcall(function()
+        local body = game:HttpGet(url)
+        writefile(BANNER_FILE, body)
+        return getcustomasset(BANNER_FILE)
+    end)
+    if ok and type(asset) == "string" and asset ~= "" then
+        return asset
+    end
+    return nil
+end
+
+function Loading.new(guiParent, bannerUrl)
+    local self = setmetatable({}, Loading)
+
+    self.Gui = New("ScreenGui", {
+        Name = "PrivateXLoading",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 100,
+        Parent = guiParent,
+    })
+
+    self.Root = New("CanvasGroup", {
+        Parent = self.Gui,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.fromRGB(10, 7, 16),
+        BorderSizePixel = 0,
+        GroupTransparency = 0,
+    })
+
+    self.Banner = New("ImageLabel", {
+        Parent = self.Root,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        ScaleType = Enum.ScaleType.Crop,
+        Visible = false,
+        ZIndex = 1,
+    })
+
+    self.Title = New("TextLabel", {
+        Parent = self.Root,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.4),
+        Size = UDim2.fromOffset(320, 64),
+        BackgroundTransparency = 1,
+        RichText = true,
+        Text = 'Private <font color="rgb(0,85,255)">X</font>',
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 44,
+        ZIndex = 2,
+    })
+
+    self.Subtitle = New("TextLabel", {
+        Parent = self.Root,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.4, 44),
+        Size = UDim2.fromOffset(320, 20),
+        BackgroundTransparency = 1,
+        Text = "loading",
+        TextColor3 = Theme.Dim,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 14,
+        ZIndex = 2,
+    })
+
+    local track = New("Frame", {
+        Parent = self.Root,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.62, 0),
+        Size = UDim2.fromOffset(260, 8),
+        BackgroundColor3 = Theme.Off,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, { Corner(4) })
+    self.Track = track
+
+    self.Fill = New("Frame", {
+        Parent = track,
+        Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, { Corner(4) })
+
+    self.Status = New("TextLabel", {
+        Parent = self.Root,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.62, 28),
+        Size = UDim2.fromOffset(320, 20),
+        BackgroundTransparency = 1,
+        Text = "starting...",
+        TextColor3 = Theme.Text,
+        TextStrokeTransparency = 0.5,
+        Font = Enum.Font.Gotham,
+        TextSize = 14,
+        ZIndex = 3,
+    })
+
+    -- Optional banner: fetched off-thread so it never delays startup.
+    task.spawn(function()
+        local asset = ResolveBannerAsset(bannerUrl)
+        if asset and self.Gui then
+            self.Banner.Image = asset
+            self.Banner.Visible = true
+            self.Title.Visible = false
+            self.Subtitle.Visible = false
+        end
+    end)
+
+    task.delay(LOADING_SAFETY_SECONDS, function()
+        self:Close()
+    end)
+
+    return self
+end
+
+function Loading:Step(alpha, text)
+    if not self.Gui then
+        return
+    end
+    self.Status.Text = text
+    Tween(self.Fill, 0.2, { Size = UDim2.fromScale(math.clamp(alpha, 0, 1), 1) })
+    task.wait(LOADING_STEP_SECONDS)
+end
+
+function Loading:Finish()
+    if not self.Gui then
+        return
+    end
+    self:Step(1, "ready")
+    local root = self.Root
+    Tween(root, 0.4, { GroupTransparency = 1 })
+    task.delay(0.45, function()
+        self:Close()
+    end)
+end
+
+function Loading:Close()
+    if self.Gui then
+        self.Gui:Destroy()
+        self.Gui = nil
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Bootstrap
+--------------------------------------------------------------------------------
+if getgenv then
+    local env = getgenv()
+    -- the second name is the pre-rename script, if it is still running
+    for _, key in ipairs({ "PrivateXUnload", "FemboyHubUnload" }) do
+        if env[key] then
+            pcall(env[key])
+        end
+    end
+end
+
+local guiParent = ResolveGuiParent()
+local loading = Loading.new(guiParent, Config.LoadingScreen.BannerUrl)
+loading:Step(0.15, "checking executor support...")
+
+local Library, libraryError = LoadLinoria()
+if not Library then
+    loading:Close()
+    error("[Private X] could not load LinoriaLib: " .. libraryError)
+end
+
+Library.AccentColor = Theme.Accent
+Library.AccentColorDark = Library:GetDarkerColor(Theme.Accent)
+Library.MainColor = Theme.Panel
+Library.BackgroundColor = Theme.Bg
+Library.OutlineColor = Theme.Off
+Library.FontColor = Theme.Text
+
+loading:Step(0.4, "building menu...")
+
+local camera = workspace.CurrentCamera
+local viewport = camera and camera.ViewportSize or Vector2.new(800, 450)
+local window = Library:CreateWindow({
+    Title = "Private X",
+    Center = true,
+    AutoShow = true,
+    TabPadding = 8,
+    MenuFadeTime = 0.2,
+    Size = UDim2.fromOffset(
+        math.clamp(viewport.X - 20, 320, 550),
+        math.clamp(viewport.Y - 70, 300, 500)
+    ),
+})
+
+local setLauncherOpen, destroyLauncher = CreateLauncher(guiParent, function()
+    task.spawn(Library.Toggle, Library)
+end)
+-- follows the window, so the menu key and Hide menu update the label too
+window.Holder:GetPropertyChangedSignal("Visible"):Connect(function()
+    setLauncherOpen(window.Holder.Visible)
+end)
+
+local function Cleanup()
+    Library.Unloaded = true
+    loading:Close()
+    destroyLauncher()
+    Aim.Stop()
+    Combat.Stop()
+    Combat.StopBulletWatch()
+    SilentSettings.Enabled = false
+    Shared.OnNamecall = nil
+    Shared.OnIndex = nil
+    Esp.Stop()
+    if getgenv then
+        getgenv().PrivateXUnload = nil
+    end
+end
+Library:OnUnload(Cleanup)
+if getgenv then
+    getgenv().PrivateXUnload = function()
+        Library:Unload()
+    end
+end
+
+-- Linoria fires some callbacks while elements are created; actions wait for this.
+local menuReady = false
+local savedFlags = {} -- { {flag, object} } for Save/LoadConfig
+
+local function AddToggle(box, flag, text, default, callback)
+    box:AddToggle(flag, { Text = text, Default = default, Callback = callback })
+    table.insert(savedFlags, { flag = flag, object = Toggles[flag] })
+end
+
+-- Linoria rounds to decimals only, so the step is snapped here.
+local function AddSlider(box, flag, text, minValue, maxValue, default, callback, step, rounding, suffix)
+    box:AddSlider(flag, {
+        Text = text,
+        Min = minValue,
+        Max = maxValue,
+        Default = default,
+        Rounding = rounding,
+        Suffix = suffix,
+        Callback = function(value)
+            local snapped = math.floor((value - minValue) / step + 0.5) * step + minValue
+            snapped = math.clamp(snapped, minValue, maxValue)
+            if math.abs(snapped - value) > 1e-6 and Options[flag] then
+                Options[flag]:SetValue(snapped)
+                return
+            end
+            callback(snapped)
+        end,
+    })
+    table.insert(savedFlags, { flag = flag, object = Options[flag] })
+end
+
+local function AddDropdown(box, flag, text, values, default, callback)
+    box:AddDropdown(flag, { Text = text, Values = values, Default = default, Callback = callback })
+    table.insert(savedFlags, { flag = flag, object = Options[flag] })
+end
+
+local function AddColor(box, flag, text, default, callback)
+    box:AddLabel(text):AddColorPicker(flag, { Default = default, Title = text, Callback = callback })
+    table.insert(savedFlags, { flag = flag, object = Options[flag] })
+end
+
+local loadingConfig, saveQueued = false, false
+
+local function SaveConfig()
+    if type(writefile) ~= "function" then
+        return false
+    end
+    local data = {}
+    for _, entry in ipairs(savedFlags) do
+        local value = entry.object.Value
+        if typeof(value) == "Color3" then
+            value = { value.R, value.G, value.B }
+        end
+        data[entry.flag] = value
+    end
+    return (pcall(function()
+        writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+    end))
+end
+
+local function QueueSave()
+    if not menuReady or loadingConfig or saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(0.6, function()
+        saveQueued = false
+        SaveConfig()
+    end)
+end
+
+local function LoadConfig()
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then
+        return false
+    end
+    local ok, data = pcall(function()
+        if not isfile(CONFIG_FILE) then
+            return nil
+        end
+        return HttpService:JSONDecode(readfile(CONFIG_FILE))
+    end)
+    if not ok or type(data) ~= "table" then
+        return false
+    end
+    loadingConfig = true
+    for _, entry in ipairs(savedFlags) do
+        local value = data[entry.flag]
+        if typeof(entry.object.Value) == "Color3" then
+            if type(value) == "table" and type(value[1]) == "number"
+                and type(value[2]) == "number" and type(value[3]) == "number" then
+                pcall(entry.object.SetValueRGB, entry.object, Color3.new(value[1], value[2], value[3]))
+            end
+        elseif value ~= nil and typeof(value) == typeof(entry.object.Value) then
+            pcall(entry.object.SetValue, entry.object, value)
+        end
+    end
+    loadingConfig = false
+    return true
+end
+
+local espTab = window:AddTab("ESP")
+local espPlayers = espTab:AddLeftGroupbox("Players")
+AddToggle(espPlayers, "esp.enabled", "ESP enabled", Settings.ESP, function(v) Settings.ESP = v end)
+AddToggle(espPlayers, "esp.box", "Box", Settings.Box, function(v) Settings.Box = v end)
+AddToggle(espPlayers, "esp.health", "Health bar + number", Settings.Health, function(v) Settings.Health = v end)
+AddToggle(espPlayers, "esp.name", "Name", Settings.Name, function(v) Settings.Name = v end)
+AddToggle(espPlayers, "esp.bounty", "Bounty bar + number", Settings.Bounty, function(v) Settings.Bounty = v end)
+AddToggle(espPlayers, "esp.distance", "Distance", Settings.Distance, function(v) Settings.Distance = v end)
+AddColor(espPlayers, "esp.boxColor", "Box color", Settings.BoxColor, function(v) Settings.BoxColor = v end)
+AddColor(espPlayers, "esp.nameColor", "Name color", Settings.NameColor, function(v) Settings.NameColor = v end)
+AddColor(espPlayers, "esp.distanceColor", "Distance color", Settings.DistanceColor, function(v) Settings.DistanceColor = v end)
+AddColor(espPlayers, "esp.healthColor", "Health color", Settings.HealthColor, function(v) Settings.HealthColor = v end)
+
+local espRange = espTab:AddRightGroupbox("Range")
+AddSlider(espRange, "esp.maxDistance", "Max distance", 100, 3000, Settings.MaxDistance, function(v) Settings.MaxDistance = v end, 50, 0, " studs")
+local bountyConfigured = Config.Bounty.Source ~= nil and Config.Bounty.Name ~= nil
+espRange:AddLabel((bountyConfigured
+    and ("Bounty source: " .. Config.Bounty.Source .. " / " .. Config.Bounty.Name
+        .. (Config.Bounty.BarMax and (" / bar max " .. Config.Bounty.BarMax) or " / bar max unset (bar drawn full)"))
+    or "Bounty source is UNSET. Fill Config.Bounty at the top of the script; the yellow bounty bar stays hidden until then."), true)
+
+local aimTab = window:AddTab("Aim")
+local aimbotBox = aimTab:AddLeftGroupbox("Aimbot")
+AddToggle(aimbotBox, "aim.enabled", "Aimbot", AimSettings.Aimbot, function(v) AimSettings.Aimbot = v end)
+AddToggle(aimbotBox, "aim.holdButton", "Hold AIM button (off = always aim)", AimSettings.HoldButton, function(v) AimSettings.HoldButton = v end)
+AddToggle(aimbotBox, "aim.wallCheck", "Wall check", AimSettings.WallCheck, function(v) AimSettings.WallCheck = v end)
+AddToggle(aimbotBox, "aim.showFov", "Show FOV circle", AimSettings.ShowFov, function(v) AimSettings.ShowFov = v end)
+AddDropdown(aimbotBox, "aim.targetPart", "Target part", { "Head", "HumanoidRootPart" }, AimSettings.TargetPart, function(v) AimSettings.TargetPart = v end)
+AddDropdown(aimbotBox, "aim.priority", "Target priority", { "Screen", "Distance", "Health" }, AimSettings.Priority, function(v) AimSettings.Priority = v end)
+AddToggle(aimbotBox, "aim.teamCheck", "Team check", AimSettings.TeamCheck, function(v) AimSettings.TeamCheck = v end)
+aimbotBox:AddLabel("Team check only has anyone to skip if this game actually assigns Teams; if it doesn't, the toggle has nothing to filter.", true)
+
+local aimTuning = aimTab:AddRightGroupbox("Tuning")
+AddSlider(aimTuning, "aim.fov", "FOV radius", 40, 400, AimSettings.FovRadius, function(v) AimSettings.FovRadius = v end, 5, 0, " px")
+AddSlider(aimTuning, "aim.smoothing", "Smoothing (1 = snap)", 1, 20, AimSettings.Smoothing, function(v) AimSettings.Smoothing = v end, 1, 0, "")
+AddSlider(aimTuning, "aim.distance", "Aim distance", 50, 1500, AimSettings.AimDistance, function(v) AimSettings.AimDistance = v end, 10, 0, " studs")
+aimTuning:AddLabel("FOV, smoothing and distance are uncalibrated starting values. Tune them in game.", true)
+
+local silentTab = window:AddTab("Silent Aim")
+local silentBox = silentTab:AddLeftGroupbox("Silent aim")
+local silentLabel
+
+-- returns true only when the selected method has its hook in place
+local function ArmSilentAim()
+    local ready, reason = SilentStatus()
+    if ready then
+        local method = Config.SilentAim.Method
+        local hooked = (method == "MouseHit" or InstallNamecallHook())
+            and ((method ~= "MouseHit" and method ~= "Auto") or InstallIndexHook())
+        if not hooked then
+            ready, reason = false, "Silent aim is gated: the hook failed to install on this executor."
+        end
+    end
+    silentLabel:SetText(reason)
+    return ready
+end
+
+local silentStats = silentBox:AddLabel("Target: none", true)
+silentBox:AddToggle("silent.enabled", { Text = "Silent aim", Default = false, Callback = function(v)
+    if v and not ArmSilentAim() then
+        Toggles["silent.enabled"]:SetValue(false)
+        return
+    end
+    SilentSettings.Enabled = v
+end })
+silentLabel = silentBox:AddLabel(select(2, SilentStatus()), true)
+AddDropdown(silentBox, "silent.method", "Shot method",
+    { "Auto", "Raycast", "FindPartOnRay", "FindPartOnRayWithIgnoreList", "FindPartOnRayWithWhitelist", "MouseHit" },
+    Config.SilentAim.Method, function(v)
+        Config.SilentAim.Method = v
+        if SilentSettings.Enabled and not ArmSilentAim() then
+            Toggles["silent.enabled"]:SetValue(false)
+        else
+            silentLabel:SetText(select(2, SilentStatus()))
+        end
+    end)
+AddSlider(silentBox, "silent.hitChance", "Hit chance", 0, 100, SilentSettings.HitChance, function(v) SilentSettings.HitChance = v end, 1, 0, "%")
+
+local silentTargeting = silentTab:AddRightGroupbox("Targeting")
+AddToggle(silentTargeting, "silent.teamCheck", "Team check", SilentSettings.TeamCheck, function(v) SilentSettings.TeamCheck = v end)
+AddToggle(silentTargeting, "silent.wallCheck", "Visibility check", SilentSettings.WallCheck, function(v) SilentSettings.WallCheck = v end)
+AddToggle(silentTargeting, "silent.showFov", "Show FOV circle", SilentSettings.ShowFov, function(v) SilentSettings.ShowFov = v end)
+AddDropdown(silentTargeting, "silent.targetPart", "Target part", { "Head", "HumanoidRootPart" }, SilentSettings.TargetPart, function(v) SilentSettings.TargetPart = v end)
+AddSlider(silentTargeting, "silent.fov", "FOV radius", 40, 400, SilentSettings.FovRadius, function(v) SilentSettings.FovRadius = v end, 5, 0, " px")
+AddSlider(silentTargeting, "silent.distance", "Max distance", 50, 1500, SilentSettings.MaxDistance, function(v) SilentSettings.MaxDistance = v end, 10, 0, " studs")
+AddSlider(silentTargeting, "silent.minRay", "Min ray length (Auto)", 5, 200, SilentSettings.MinRayLength, function(v) SilentSettings.MinRayLength = v end, 5, 0, " studs")
+
+local miscTab = window:AddTab("Misc")
+
+local punchBox = miscTab:AddLeftGroupbox("Punch aura")
+local punchLabel = punchBox:AddLabel("Off.", true)
+AddToggle(punchBox, "combat.punch", "Punch aura", CombatSettings.PunchAura, function(v) CombatSettings.PunchAura = v end)
+AddToggle(punchBox, "combat.punchTeam", "Team check", CombatSettings.PunchTeamCheck, function(v) CombatSettings.PunchTeamCheck = v end)
+AddToggle(punchBox, "combat.punchFace", "Face target", CombatSettings.PunchFace, function(v) CombatSettings.PunchFace = v end)
+AddToggle(punchBox, "combat.punchWall", "Wall check", CombatSettings.PunchWallCheck, function(v) CombatSettings.PunchWallCheck = v end)
+AddDropdown(punchBox, "combat.punchMethod", "Swing method", { "Activate", "Click" }, CombatSettings.PunchMethod, function(v) CombatSettings.PunchMethod = v end)
+AddSlider(punchBox, "combat.punchRange", "Range", 2, 30, CombatSettings.PunchRange, function(v) CombatSettings.PunchRange = v end, 1, 0, " studs")
+AddSlider(punchBox, "combat.punchInterval", "Interval", 0.1, 2, CombatSettings.PunchInterval, function(v) CombatSettings.PunchInterval = v end, 0.1, 1, " s")
+
+local visualsBox = miscTab:AddLeftGroupbox("Gun color")
+local gunColorLabel = visualsBox:AddLabel("Off.", true)
+local function RefreshGun()
+    if menuReady then
+        local _, message = Combat.RefreshGun()
+        gunColorLabel:SetText(message)
+    end
+end
+AddToggle(visualsBox, "misc.gunEnabled", "Custom gun color", false, function(v)
+    CombatSettings.GunColorEnabled = v
+    local _, message = Combat.RefreshGun()
+    gunColorLabel:SetText(message)
+end)
+AddToggle(visualsBox, "misc.gunTextures", "Hide textures", CombatSettings.GunHideTextures, function(v)
+    CombatSettings.GunHideTextures = v
+    RefreshGun()
+end)
+AddToggle(visualsBox, "misc.gunViewmodel", "Color viewmodel too", CombatSettings.GunViewmodel, function(v)
+    CombatSettings.GunViewmodel = v
+    RefreshGun()
+end)
+AddColor(visualsBox, "misc.gunColor", "Gun color", CombatSettings.GunColor, function(color)
+    CombatSettings.GunColor = color
+    if menuReady then
+        local _, message = Combat.PaintGun()
+        gunColorLabel:SetText(message)
+    end
+end)
+visualsBox:AddButton("Reset gun color", function()
+    Toggles["misc.gunEnabled"]:SetValue(false)
+end)
+
+local bulletBox = miscTab:AddRightGroupbox("Bullet tracking")
+local bulletLabel = bulletBox:AddLabel("Off.", true)
+AddToggle(bulletBox, "combat.bulletTrack", "Bullet tracking", false, function(v)
+    CombatSettings.BulletTrack = v
+    if v then
+        Combat.StartBulletWatch()
+    else
+        Combat.StopBulletWatch()
+    end
+end)
+AddToggle(bulletBox, "combat.bulletTeam", "Team check", CombatSettings.BulletTeamCheck, function(v) CombatSettings.BulletTeamCheck = v end)
+AddToggle(bulletBox, "combat.bulletWall", "Wall check", CombatSettings.BulletWallCheck, function(v) CombatSettings.BulletWallCheck = v end)
+AddSlider(bulletBox, "combat.bulletTurn", "Turn rate", 30, 720, CombatSettings.BulletTurnRate, function(v) CombatSettings.BulletTurnRate = v end, 10, 0, " deg/s")
+AddSlider(bulletBox, "combat.bulletCone", "Target cone", 5, 90, CombatSettings.BulletCone, function(v) CombatSettings.BulletCone = v end, 5, 0, " deg")
+AddSlider(bulletBox, "combat.bulletDistance", "Max distance", 50, 1500, CombatSettings.BulletDistance, function(v) CombatSettings.BulletDistance = v end, 10, 0, " studs")
+AddSlider(bulletBox, "combat.bulletVelocity", "Velocity threshold", 10, 300, CombatSettings.BulletVelocity, function(v) CombatSettings.BulletVelocity = v end, 5, 0, " studs/s")
+AddSlider(bulletBox, "combat.bulletSpawn", "Spawn radius", 5, 80, CombatSettings.BulletSpawn, function(v) CombatSettings.BulletSpawn = v end, 5, 0, " studs")
+AddSlider(bulletBox, "combat.bulletLife", "Trail lifetime", 0.1, 2, CombatSettings.BulletTrailLife, function(v) CombatSettings.BulletTrailLife = v end, 0.1, 1, " s")
+AddColor(bulletBox, "combat.bulletColor", "Trail color", CombatSettings.BulletColor, function(color) CombatSettings.BulletColor = color end)
+local bulletProbeLabel = bulletBox:AddLabel("Probe is off.", true)
+bulletBox:AddButton("Probe fast parts (5s)", function()
+    BulletProbe.Start(5)
+    bulletProbeLabel:SetText("Probing for 5 seconds...")
+    task.delay(5.2, function()
+        bulletProbeLabel:SetText(BulletProbe.Summary())
+    end)
+end)
+
+local hubBox = miscTab:AddLeftGroupbox("Hub")
+hubBox:AddButton("Close menu", function() task.spawn(Library.Toggle, Library) end)
+hubBox:AddButton("ESP diagnostics", function()
+    Library:Notify("ESP diagnostics\n" .. Esp.Diagnose(), 12)
+end)
+hubBox:AddButton("Save settings now", function()
+    Library:Notify(SaveConfig() and "Settings saved." or "Could not save: executor has no writefile.", 3)
+end)
+hubBox:AddButton("Unload Private X", function()
+    Library:Unload()
+end)
+hubBox:AddLabel("Menu key"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu key" })
+Library.ToggleKeybind = Options.MenuKeybind
+
+Shared.OnNamecall = OnNamecall
+Shared.OnIndex = OnIndex
+
+task.spawn(function()
+    while not Library.Unloaded and punchLabel do
+        punchLabel:SetText(Combat.PunchStatus)
+        silentStats:SetText(string.format("Target: %s\nRedirected: %d\nIgnored rays: %d\nError: %s",
+            Silent.TargetName or "none", Silent.Redirected, Silent.Ignored, Silent.LastError or "none"))
+        if CombatSettings.BulletTrack then
+            bulletLabel:SetText(Combat.BulletStatus)
+        else
+            bulletLabel:SetText("Off.")
+        end
+        task.wait(0.5)
+    end
+end)
+
+loading:Step(0.7, "starting esp...")
+Esp.Start(guiParent)
+loading:Step(0.85, "starting aim...")
+Aim.Start(guiParent)
+Combat.Start()
+local restored = LoadConfig()
+-- OnChanged fires once on attach; menuReady is still false so nothing is written
+for _, entry in ipairs(savedFlags) do
+    entry.object:OnChanged(QueueSave)
+end
+menuReady = true
+loading:Finish()
+Library:Notify(restored and "Settings restored. Tap Close / Open or press the menu key." or "Ready. Tap Close / Open or press the menu key.", 4)
